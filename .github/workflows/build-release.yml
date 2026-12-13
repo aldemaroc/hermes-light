@@ -16,6 +16,12 @@ concurrency:
   group: build-${{ inputs.tag }}
   cancel-in-progress: false
 
+env:
+  # pnpm is pinned by the upstream repo (pm/lock.json) and its preinstall hook
+  # fails the whole install on any other version.
+  PNPM_VERSION: 12.15.0
+  NODE_VERSION: '26'
+
 jobs:
   prepare:
     runs-on: ubuntu-latest
@@ -30,14 +36,23 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="${{ inputs.tag }}"
-          out=$(python3 scripts/quad.py "$tag" 2>/tmp/epoch.txt)
-          epoch=$(cat /tmp/epoch.txt 2>/dev/null || true)
-          if [ -z "$epoch" ]; then echo "::error::quad.py failed"; cat /tmp/epoch.txt; exit 1; fi
-          echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
-          echo "quad=$out" >> "$GITHUB_OUTPUT"
-          echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
-          echo "tag=$tag version=${tag#v} quad=$out epoch=$epoch"
+          python3 scripts/quad.py "$tag" > /tmp/quad.txt 2>/tmp/epoch.txt
+          quad=$(head -1 /tmp/quad.txt)
+          epoch=$(head -1 /tmp/epoch.txt)
+          if [ -z "$quad" ] || [ -z "$epoch" ]; then
+            echo "::error::quad.py produced no version"
+            cat /tmp/quad.txt /tmp/epoch.txt
+            exit 1
+          fi
+          version="${tag#v}"
+          {
+            echo "version=$version"
+            echo "quad=$quad"
+            echo "epoch=$epoch"
+          } >> "$GITHUB_OUTPUT"
+          echo "tag=$tag version=$version quad=$quad epoch=$epoch"
 
   build:
     needs: prepare
@@ -65,56 +80,74 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: builder
+
       - uses: actions/checkout@v4
         with:
           repository: NousResearch/hermes-agent
           ref: ${{ inputs.tag }}
           path: src
           fetch-depth: 1
+
       - name: Apply hermes-light patch
         working-directory: src
         shell: bash
         run: |
-          git -c core.autocrlf=false apply --whitespace=nowarn ../builder/patches/0001-hermes-light.patch || git apply --ignore-whitespace ../builder/patches/0001-hermes-light.patch
+          set -euo pipefail
+          # Windows runners ship core.autocrlf=true, which rewrites the patch's
+          # context lines and makes it unapplicable. Force LF for this apply.
+          git -c core.autocrlf=false apply --whitespace=nowarn \
+            ../builder/patches/0001-hermes-light.patch
+
       - uses: actions/setup-node@v4
         with:
-          node-version: '26'
+          node-version: ${{ env.NODE_VERSION }}
+
       - name: Install desktop deps
         working-directory: src
         shell: bash
         run: |
+          set -euo pipefail
           corepack enable
-          corepack prepare pnpm@12.15.0 --activate
+          corepack prepare "pnpm@${PNPM_VERSION}" --activate
           pnpm --version
           pnpm install --filter hermes... --frozen-lockfile
+
       - name: Build + package (light)
         working-directory: src/apps/desktop
         shell: bash
         env:
           HERMES_DESKTOP_VARIANT: light
           HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
-          HERMES_RELEASE_EPOCH: ${{ needs.prepare.outputs.epoch }}
+          HERMES_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          # Feed origin baked into the app: the stable GitHub raw path of the
+          # `feed` branch. Installers themselves are release assets, addressed
+          # absolutely via HERMES_LIGHT_ARTIFACT_BASE.
           CLOUDFLARE_R2_PUBLIC_URL: https://raw.githubusercontent.com/${{ github.repository }}/feed
           HERMES_LIGHT_ARTIFACT_BASE: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}
-          HERMES_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           NODE_OPTIONS: --max-old-space-size=16384
           ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/eb
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
-          # Local PFX signing (no Azure): sign-msix hook falls back to signtool with this cert if set.
-          HERMES_LIGHT_PFX: ${{ runner.temp }}/sign.pfx
-          HERMES_LIGHT_PFX_PASSWORD: ${{ secrets.HERMES_LIGHT_CERT_PASSWORD }}
         run: |
-          if [ -n "${{ secrets.HERMES_LIGHT_CERT_PFX_B64 }}" ]; then
-            printf '%s' "${{ secrets.HERMES_LIGHT_CERT_PFX_B64 }}" | base64 -d > "$HERMES_LIGHT_PFX"
-          fi
+          set -euo pipefail
           pnpm run build
-          pnpm exec electron-builder ${{ matrix.archflag }} --publish never --config electron-builder.config.cjs 2>&1 | tail -60
-      - name: Upload artifacts
+          pnpm exec electron-builder ${{ matrix.archflag }} --publish never \
+            --config electron-builder.config.cjs
+
+      - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: src/apps/desktop/release/
-          if-no-files-found: warn
+          # Only real deliverables: release/ also holds win-unpacked and unpacked
+          # build trees that would bloat every artifact by hundreds of MB.
+          path: |
+            src/apps/desktop/release/*.msix
+            src/apps/desktop/release/*.msixbundle
+            src/apps/desktop/release/*.dmg
+            src/apps/desktop/release/*.zip
+            src/apps/desktop/release/*.AppImage
+            src/apps/desktop/release/*.yml
+            src/apps/desktop/release/*.blockmap
+          if-no-files-found: error
           retention-days: 7
 
   bundle-windows:
@@ -124,61 +157,93 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: builder
-      - name: Download windows artifacts
-        uses: actions/download-artifact@v4
+
+      - uses: actions/download-artifact@v4
         with:
           pattern: win32-*
           path: merged
           merge-multiple: true
+
       - name: Collect MSIX packages
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p release-in
-          find merged -name '*.msix' -exec cp {} release-in/ \;
+          count=0
+          while IFS= read -r -d '' f; do
+            cp "$f" release-in/
+            count=$((count + 1))
+          done < <(find merged -name '*.msix' -print0)
+          echo "collected $count package(s)"
+          if [ "$count" -lt 2 ]; then
+            echo "::error::expected an x64 and an arm64 MSIX, got $count"
+            exit 1
+          fi
           ls -lh release-in/
+
       - name: Bundle and sign (universal msixbundle)
         shell: pwsh
         env:
           PFX_B64: ${{ secrets.HERMES_LIGHT_CERT_PFX_B64 }}
           PFX_PASSWORD: ${{ secrets.HERMES_LIGHT_CERT_PASSWORD }}
+          QUAD: ${{ needs.prepare.outputs.quad }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          if ([string]::IsNullOrWhiteSpace($env:PFX_B64)) {
+            throw 'HERMES_LIGHT_CERT_PFX_B64 secret is empty'
+          }
           $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
           [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
-          ./builder/scripts/bundle-msix.ps1 -ReleaseDir release-in -PfxPath $pfx -PfxPassword $env:PFX_PASSWORD -Version "${{ needs.prepare.outputs.quad }}"
-      - name: Upload bundles
+          ./builder/scripts/bundle-msix.ps1 -ReleaseDir release-in -PfxPath $pfx `
+            -PfxPassword $env:PFX_PASSWORD -Version $env:QUAD
+
+      - name: Upload bundle
         uses: actions/upload-artifact@v4
         with:
           name: windows-bundles
           path: release-in/*.msixbundle
           if-no-files-found: error
+          retention-days: 7
 
   publish:
     needs: [prepare, build, bundle-windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
+
+      - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Collect windows bundle
+
+      - name: Inspect collected artifacts
         run: |
-          mkdir -p installer-payload
-          BUNDLE=$(find artifacts -name '*.msixbundle' | head -1)
-          echo "bundle=$BUNDLE"
-          cp "$BUNDLE" installer-payload/HermesLight-win.msixbundle
-          cp installer/HermesLight-testcert.cer installer-payload/
-          ls -lh installer-payload/
-      - name: Build Windows Setup.exe (NSIS)
+          set -euo pipefail
+          find artifacts -type f \( -name '*.msix' -o -name '*.msixbundle' -o -name '*.dmg' \
+            -o -name '*.zip' -o -name '*.AppImage' -o -name '*.yml' \) -printf '%p %s\n' | sort
+
+      - name: Build Setup.exe payload
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
+          set -euo pipefail
           sudo apt-get update -qq
           sudo apt-get install -y -qq nsis
+          bundle=$(find artifacts -name '*.msixbundle' -print -quit)
+          if [ -z "$bundle" ]; then
+            echo "::error::no .msixbundle produced by bundle-windows"
+            exit 1
+          fi
+          mkdir -p installer-payload
+          cp "$bundle" installer-payload/HermesLight-win.msixbundle
+          cp installer/HermesLight-testcert.cer installer-payload/
+          cp installer/install.ps1 installer-payload/
           cp installer/HermesLight-Setup.nsi installer-payload/
-          cd installer-payload
-          makensis -V2 -DVERSION=${{ needs.prepare.outputs.version }} HermesLight-Setup.nsi
-          ls -lh *.exe
-          cp HermesLight-Setup-*.exe "$GITHUB_WORKSPACE/setup-out.exe"
-      - name: Assemble release assets
+          ( cd installer-payload && makensis -V2 -DVERSION="$VERSION" HermesLight-Setup.nsi )
+          test -f "installer-payload/HermesLight-Setup-$VERSION.exe"
+          cp "installer-payload/HermesLight-Setup-$VERSION.exe" setup-out.exe
+          ls -lh setup-out.exe
+
+      - name: Assemble release assets and feeds
         env:
           FEED_BASE: https://raw.githubusercontent.com/${{ github.repository }}/feed
           TAG: ${{ inputs.tag }}
@@ -186,45 +251,57 @@ jobs:
           QUAD: ${{ needs.prepare.outputs.quad }}
           REPO: ${{ github.repository }}
         run: |
-          mkdir -p dist-assets
+          set -euo pipefail
+          mkdir -p dist-assets extra
           printf '%s\n' "$FEED_BASE" > dist-assets/feed-base.txt
-          mkdir -p extra
-          if [ -f setup-out.exe ]; then cp setup-out.exe "extra/HermesLight-Setup-$VERSION.exe"; fi
-          python3 scripts/assemble-release.py --tag "$TAG" --version "$VERSION" --quad "$QUAD" --repo "$REPO" --artifacts artifacts --out dist-assets
-          if [ -f "extra/HermesLight-Setup-$VERSION.exe" ]; then cp "extra/HermesLight-Setup-$VERSION.exe" dist-assets/; fi
-          ls dist-assets/*.exe dist-assets/*.msixbundle dist-assets/*.dmg dist-assets/*.AppImage 2>/dev/null || true
-          ls dist-assets/ | head -60
-      - name: Publish feed/ branch (subdir layout via git)
+          cp setup-out.exe "extra/HermesLight-Setup-$VERSION.exe"
+          python3 scripts/assemble-release.py \
+            --tag "$TAG" --version "$VERSION" --quad "$QUAD" --repo "$REPO" \
+            --artifacts artifacts --extra extra --out dist-assets
+          echo "--- release assets ---"
+          ls -lh dist-assets/
+          echo "--- feed tree ---"
+          find dist-assets/feed-tree -type f -printf '%P %s\n' | sort
+
+      - name: Publish feed branch
         env:
           TAG: ${{ inputs.tag }}
         run: |
-          # GitHub Release assets are flat; the feed subdir layout lives on the `feed` branch
-          # served via raw.githubusercontent. Push dist-assets/feed-tree/* to feed branch.
-          if [ -d dist-assets/feed-tree ]; then
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git checkout --orphan feed-tmp
-            git rm -rf . >/dev/null 2>&1 || true
-            cp -a dist-assets/feed-tree/. .
-            git add -A
-            git commit -m "feed $TAG" || true
-            git push -f origin HEAD:feed
-            git checkout main
-          fi
+          set -euo pipefail
+          test -d dist-assets/feed-tree || { echo "::error::no feed tree"; exit 1; }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout --orphan feed-publish
+          git rm -rf --quiet . || true
+          cp -a dist-assets/feed-tree/. .
+          git add -A
+          git commit --quiet -m "feed $TAG"
+          git push --force origin HEAD:feed
+          echo "feed branch updated"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ inputs.tag }}
           name: Hermes Light ${{ inputs.tag }}
           body: |
-            Hermes Light (remote-only desktop client) built from upstream `${{ inputs.tag }}`.
+            Hermes Light — remote-only desktop client built from upstream `${{ inputs.tag }}`.
 
-            Windows: run `HermesLight-Setup-${{ needs.prepare.outputs.version }}.exe`. It trusts the signing certificate on this machine, installs the MSIX and registers for automatic updates.
-            macOS: open the `.dmg` (ARM64). Right-click -> Open on first launch (unsigned).
-            Linux: run the AppImage (`chmod +x` first).
+            **Windows** — run `HermesLight-Setup-${{ needs.prepare.outputs.version }}.exe`.
+            It asks for elevation once, trusts the release certificate on this machine,
+            installs the MSIX bundle and registers for automatic updates.
 
-            Update feeds live on the `feed` branch (raw.githubusercontent.com) and in this release assets.
+            **macOS (arm64)** — open the `.dmg` and drag to Applications. The build is not
+            notarized: right-click → Open the first time. In-app updates are unavailable
+            on macOS because no Apple signing identity is used.
+
+            **Linux** — `chmod +x` the AppImage and run it. In-app updates work.
+
+            **Automatic updates** — Windows and Linux builds poll this repository via
+            `raw.githubusercontent.com/${{ github.repository }}/feed/`. The feed branch
+            holds the descriptors; installers live as release assets.
           files: |
+            dist-assets/*.exe
             dist-assets/*.msixbundle
             dist-assets/*.msix
             dist-assets/*.dmg
@@ -232,5 +309,6 @@ jobs:
             dist-assets/*.AppImage
             dist-assets/*.yml
             dist-assets/SHA256SUMS.txt
+          fail_on_unmatched_files: false
           draft: false
           prerelease: false

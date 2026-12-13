@@ -54,8 +54,34 @@ Write-Host "signing $bundleName"
 if ($LASTEXITCODE -ne 0) { throw "signtool failed on bundle (exit $LASTEXITCODE)" }
 
 # 4. prove it: verify is what Windows checks before installing.
-& $signtool verify /pa $bundlePath
+#    Verify /pa validates the full chain, so the signing certificate must be
+#    trusted on this machine first. Importing it here also mirrors what
+#    Setup.exe does on a user's PC, so this is the real install precondition.
+$cerPath = Join-Path $PSScriptRoot '..' 'installer' 'HermesLight-testcert.cer'
+$certDir = Split-Path -Parent $PfxPath
+$cerCandidate = Join-Path $certDir 'HermesLight-testcert.cer'
+if (-not (Test-Path $cerCandidate) -and (Test-Path $cerPath)) {
+  Copy-Item $cerPath $cerCandidate -Force
+}
+if (Test-Path $cerCandidate) {
+  $already = Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
+             Where-Object { $_.Subject -eq 'CN=Nous Research Inc., O=Nous Research Inc., L=Austin, S=Texas, C=US' }
+  if (-not $already) {
+    Write-Host "trusting signing certificate for verification"
+    Import-Certificate -FilePath $cerCandidate -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+  }
+} else {
+  Write-Host "WARN: no .cer next to the PFX; verification will fail without a trusted root"
+}
+
+& $signtool verify /pa /v $bundlePath
 if ($LASTEXITCODE -ne 0) { throw "signature verification failed on $bundleName" }
+
+# 5. the inner packages must verify too: Windows checks each one on install.
+foreach ($f in $msixFiles) {
+  & $signtool verify /pa $f.FullName
+  if ($LASTEXITCODE -ne 0) { throw "inner package verification failed: $($f.Name)" }
+}
 
 Write-Host "OK $bundlePath"
 Get-Item $bundlePath | Select-Object Name, Length

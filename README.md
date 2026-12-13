@@ -29,3 +29,21 @@ Desktop builds check this repository for newer versions (`light.yml` / `light-ca
 `.github/workflows/check-upstream.yml` polls upstream every 6 hours. New tag → `build-release.yml` checks out upstream at that tag, applies `patches/`, builds with `HERMES_DESKTOP_VARIANT=light`, signs the Windows MSIX with the stored certificate secret and publishes a GitHub Release with all installers and feeds.
 
 License: GPL v3 (same as upstream desktop). Not affiliated with Nous Research.
+
+## Update feeds
+
+Windows and Linux builds poll this repository for new versions.
+
+- Feed descriptors live on the `feed` branch, served via
+  `raw.githubusercontent.com/aldemaroc/hermes-light/feed/`:
+  - `releases/win32/light/stable/stable.appinstaller`
+  - `releases/darwin/light/stable/stable-mac.yml`
+  - `releases/linux/stable/stable-linux.yml`
+  - `releases/linux/stable/stable-linux-arm64.yml`
+- Installers are release assets under
+  `github.com/aldemaroc/hermes-light/releases/download/<tag>/`, referenced
+  absolutely from the feed files, so no binaries are committed to the branch.
+- Windows installs bind to the feed through the `Update.appinstaller` the MSIX
+  embeds (`uap13:AutoUpdate`), registered by the OS at install time.
+- macOS in-app updates are disabled: the builds are unsigned, and
+  electron-updater refuses to swap an unverified bundle.

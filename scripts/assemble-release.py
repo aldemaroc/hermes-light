@@ -78,6 +78,7 @@ def main():
     ap.add_argument("--quad", required=True)
     ap.add_argument("--repo", required=True)
     ap.add_argument("--artifacts", required=True)
+    ap.add_argument("--extra", action="append", default=[])
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -86,9 +87,14 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     asset_base = f"https://github.com/{args.repo}/releases/download/{args.tag}"
 
+    KEEP = (".msix", ".msixbundle", ".dmg", ".zip", ".appimage", ".yml", ".blockmap")
     assets = {}
     for p in sorted(art.rglob("*")):
         if not p.is_file():
+            continue
+        if not p.suffix.lower() in KEEP:
+            continue
+        if p.name in ("builder-debug.yml", "builder-effective-config.yaml"):
             continue
         name = p.name
         if name in assets:
@@ -96,8 +102,16 @@ def main():
         dest = out / name
         shutil.copy2(p, dest)
         assets[name] = dest
+    for extra_dir in args.extra:
+        for p in sorted(pathlib.Path(extra_dir).rglob("*")):
+            if p.is_file() and p.name not in assets:
+                dest = out / p.name
+                shutil.copy2(p, dest)
+                assets[p.name] = dest
     files = list(assets.values())
     print(f"assets: {len(files)}")
+    for f in files:
+        print("  ", f.name, f.stat().st_size)
 
     feed_root = out / "feed-tree"
     win_dir = feed_root / "releases/win32/light" / STABLE
