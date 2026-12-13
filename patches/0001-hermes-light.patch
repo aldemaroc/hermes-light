@@ -531,7 +531,7 @@ index d1cea9c..49a98a4 100644
  
  STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"
 diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
-index 189c047..c55eb94 100644
+index 189c047..5bb0a8e 100644
 --- a/scripts/msix-shared.mjs
 +++ b/scripts/msix-shared.mjs
 @@ -269,7 +269,8 @@ export const EMBEDDED_APPINSTALLER_PATH = 'app\\resources\\Update.appinstaller'
@@ -544,3 +544,39 @@ index 189c047..c55eb94 100644
    const value = String(tag || '')
    /** @type {'stable' | 'canary' | null} */
    let channel = null
+@@ -363,6 +364,24 @@ export function stageChannelManifest(desktopDir, request) {
+   fs.writeFileSync(extensions, xml.replace(/<uap5:Extension\b[^>]*Category="windows\.appExecutionAlias"[^>]*>[\s\S]*?<\/uap5:Extension>/g, ''), 'utf8')
+ }
+ 
++/**
++ * hermes-light: the native quad of a release tag is derived from the tag's own
++ * creation time, so rebuilding a shipped tag always yields the same package
++ * version, which an installed client can never update to. An explicit
++ * HERMES_MSIX_QUAD lets a rebuild publish a higher package version without
++ * inventing an upstream tag; it must still be a valid native quad.
++ *
++ * @param {string} tag @param {string} repoRoot @returns {string}
++ */
++function packageQuad(tag, repoRoot) {
++  const override = String(process.env.HERMES_MSIX_QUAD || '').trim()
++  if (!override) return nativeQuad(String(tag), releaseEpoch(String(tag), repoRoot))
++  if (!/^[1-9]\d*\.\d+\.\d+\.\d+$/.test(override) || override.split('.').some(part => Number(part) > 65535)) {
++    throw new Error(`HERMES_MSIX_QUAD must be a native package version (year.hour.seconds.0): ${override}`)
++  }
++  return override
++}
++
+ /**
+  * Resolve the app identity for a desktop build from the app dir: the product
+  * identity + package version. Pure-ish (reads product-identity.cjs and
+@@ -407,7 +426,9 @@ export function appIdentity(desktopDir, tag = process.env.HERMES_PAYLOAD_TAG ||
+   if (CANARY_TAG_RE.test(String(tag)) || COMMIT_TAG_RE.test(String(tag)) || (tag && STABLE_TAG_RE.test(tag))) {
+     return {
+       identity,
+-      version: nativeQuad(String(tag), releaseEpoch(String(tag), repoRoot)),
++      // hermes-light: honor HERMES_MSIX_QUAD so a rebuild can ship a higher
++      // package version than the tag's own.
++      version: packageQuad(String(tag), repoRoot),
+       fileVersion: artifactFileVersion(requireReleaseVersion(String(tag))),
+       name: identity.artifactNamePascal,
+     }
