@@ -269,15 +269,34 @@ jobs:
         run: |
           set -euo pipefail
           test -d dist-assets/feed-tree || { echo "::error::no feed tree"; exit 1; }
+
+          # GitHub rejects any blob over 100 MiB, so assert the feed tree only
+          # carries descriptors before touching git. `git rm -rf .` drops
+          # .gitignore from the working tree, which is why the stage must add
+          # only the feed directory rather than `git add -A`.
+          big=$(find dist-assets/feed-tree -type f -size +95M -printf '%p %s\n' || true)
+          if [ -n "$big" ]; then
+            echo "::error::feed tree contains files too large for git"
+            echo "$big"
+            exit 1
+          fi
+
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout --orphan feed-publish
           git rm -rf --quiet . || true
           cp -a dist-assets/feed-tree/. .
-          git add -A
+          test -d releases || { echo "::error::feed tree has no releases directory"; exit 1; }
+          git add --force releases
+          staged=$(git diff --cached --name-only | wc -l)
+          echo "staged $staged feed file(s)"
+          if [ "$staged" -eq 0 ]; then
+            echo "::error::nothing staged for the feed branch"
+            exit 1
+          fi
           git commit --quiet -m "feed $TAG"
           git push --force origin HEAD:feed
-          echo "feed branch updated"
+          echo "feed branch updated: https://raw.githubusercontent.com/${{ github.repository }}/feed/releases/win32/light/stable/stable.appinstaller"
 
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
