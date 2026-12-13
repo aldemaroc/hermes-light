@@ -82,6 +82,8 @@ jobs:
         shell: bash
         run: |
           corepack enable
+          corepack prepare pnpm@12.15.0 --activate
+          pnpm --version
           pnpm install --filter hermes... --frozen-lockfile
       - name: Build + package (light)
         working-directory: src/apps/desktop

@@ -1,8 +1,18 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index a6f48d49..37bcf6f3 100644
+index a6f48d496d..59e5fddc2e 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
-@@ -285,6 +285,7 @@ module.exports = {
+@@ -92,7 +92,8 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
+ const feedChannel = channel === 'canary' || channel === 'light-canary' ? 'canary' : 'stable'
+ const macFeed = channelRequest ? null : feedContract.darwinFeed(feedChannel, light)
+ const publicUrl = feedContract.feedBaseUrl(process.env.CLOUDFLARE_R2_PUBLIC_URL)
+-const linuxFeed = channelRequest || light ? null : feedContract.linuxFeed(feedChannel, 'x64')
++// hermes-light: Light gets a linux feed too.
++const linuxFeed = channelRequest ? null : feedContract.linuxFeed(feedChannel, 'x64')
+ const autoUpdateFeed = sideloadAutoUpdateFeed({
+   tag: process.env.HERMES_PAYLOAD_TAG,
+   store,
+@@ -285,6 +286,7 @@ module.exports = {
      extraResources: [
        { from: 'scripts/update-relaunch-waiter.ps1', to: 'update-relaunch-waiter.ps1' },
        { from: 'scripts/stage-msix-update.ps1', to: 'stage-msix-update.ps1' },
@@ -11,7 +21,7 @@ index a6f48d49..37bcf6f3 100644
      ],
      ...windowsSigning()
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 14c86e24..bd853ed3 100644
+index 14c86e2408..bd853ed3de 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
 @@ -3409,13 +3409,14 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
@@ -33,16 +43,32 @@ index 14c86e24..bd853ed3 100644
            env: process.env, channel: resolveUpdaterChannelFromStamp(), light: isLightVariant(),
            feedBaseUrl: resolveDesktopFeedBaseUrl(), identityName: PRODUCT_IDENTITY.msixAppIdWithOrg,
            resourcesPath: process.resourcesPath,
+diff --git a/apps/desktop/scripts/before-build.mjs b/apps/desktop/scripts/before-build.mjs
+index faab80aff4..51af0b7e7b 100644
+--- a/apps/desktop/scripts/before-build.mjs
++++ b/apps/desktop/scripts/before-build.mjs
+@@ -147,9 +147,8 @@ function writeMsixExtensions() {
+   //   * Id caps at 39 chars (opaque makeappx maxLength violation otherwise) —
+   //     it only discriminates within the package, so it stays a fixed short
+   //     literal and DisplayName carries the variant name.
+-  const copilot = light
+-    ? ''
+-    : `<uap3:Extension
++  // hermes-light: Copilot-key enabled for Light too.
++  const copilot = `<uap3:Extension
+     xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
+     Category="windows.appExtension">
+   <uap3:AppExtension
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 new file mode 100644
-index 00000000..65cc3adc
+index 0000000000..65cc3adc98
 --- /dev/null
 +++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 @@ -0,0 +1 @@
 +# hermes-light checker package (windows_appinstaller_update vendored for Light update checks)
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 new file mode 100644
-index 00000000..71b34f93
+index 0000000000..71b34f9350
 --- /dev/null
 +++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 @@ -0,0 +1,96 @@
@@ -143,7 +169,7 @@ index 00000000..71b34f93
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/apps/desktop/scripts/write-build-stamp.mjs b/apps/desktop/scripts/write-build-stamp.mjs
-index 93e7ba46..39a5bee0 100644
+index 93e7ba4640..39a5bee0af 100644
 --- a/apps/desktop/scripts/write-build-stamp.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.mjs
 @@ -260,7 +260,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
@@ -156,3 +182,17 @@ index 93e7ba46..39a5bee0 100644
    }[variant]
    if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
    if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
+diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
+index 189c0478aa..c55eb9481d 100644
+--- a/scripts/msix-shared.mjs
++++ b/scripts/msix-shared.mjs
+@@ -269,7 +269,8 @@ export const EMBEDDED_APPINSTALLER_PATH = 'app\\resources\\Update.appinstaller'
+  * @returns {{ channel: 'stable' | 'canary', publicBase: string } | null}
+  */
+ export function sideloadAutoUpdateFeed({ tag, store, light, channelRequest, publicUrl, variant }) {
+-  if (store || light || channelRequest || variant !== 'bundled') return null
++  if (store || channelRequest) return null
++  if (variant !== 'bundled' && variant !== 'light') return null
+   const value = String(tag || '')
+   /** @type {'stable' | 'canary' | null} */
+   let channel = null
