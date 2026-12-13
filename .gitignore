@@ -1,0 +1,7 @@
+dist-assets/
+artifacts/
+merged/
+.pfx-b64.txt
+.pfx-password.txt
+__pycache__/
+*.pyc

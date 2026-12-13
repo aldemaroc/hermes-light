@@ -1,0 +1,1 @@
+GPL v3 - see LICENSE. Built artifacts are modified builds of NousResearch/hermes-agent (GPL v3).
