@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index a6f48d496d..53c3312784 100644
+index a6f48d496d..d9e0a7fe99 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
 @@ -92,7 +92,8 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
@@ -12,7 +12,17 @@ index a6f48d496d..53c3312784 100644
  const autoUpdateFeed = sideloadAutoUpdateFeed({
    tag: process.env.HERMES_PAYLOAD_TAG,
    store,
-@@ -285,6 +286,7 @@ module.exports = {
+@@ -134,6 +135,9 @@ module.exports = {
+           : { provider: 'github', owner, repo, channel }
+       ],
+   extraMetadata: {
++    // hermes-light: source builds carry package.json 0.0.0; the upstream release
++    // version rides here so artifact filenames and app.getVersion() are real.
++    ...(process.env.HERMES_RELEASE_VERSION ? { version: process.env.HERMES_RELEASE_VERSION } : {}),
+     name: appNamePascal,
+     // Electron bootstrap reads package.productName before main.ts. Keep the
+     // shipped stable default, but isolate nonstable userData from first access.
+@@ -285,6 +289,7 @@ module.exports = {
      extraResources: [
        { from: 'scripts/update-relaunch-waiter.ps1', to: 'update-relaunch-waiter.ps1' },
        { from: 'scripts/stage-msix-update.ps1', to: 'stage-msix-update.ps1' },
@@ -20,19 +30,6 @@ index a6f48d496d..53c3312784 100644
        ...(autoUpdateFeed ? [{ from: 'build/Update.appinstaller', to: 'Update.appinstaller' }] : [])
      ],
      ...windowsSigning()
-@@ -348,6 +350,12 @@ module.exports = {
-   }
- }
- 
-+// hermes-light: source builds carry package.json 0.0.0; stamp the upstream release
-+// version onto the config so artifact filenames and app.getVersion() are real.
-+if (process.env.HERMES_RELEASE_VERSION) {
-+  Object.assign(module.exports, { version: process.env.HERMES_RELEASE_VERSION })
-+}
-+
- if (channelRequest) {
-   Object.assign(module.exports, { buildVersion: channelRequest.version })
-   Object.assign(module.exports.extraMetadata, {
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
 index 14c86e2408..bd853ed3de 100644
 --- a/apps/desktop/electron/main.ts
