@@ -73,7 +73,8 @@ jobs:
       - name: Apply hermes-light patch
         working-directory: src
         shell: bash
-        run: git apply ../builder/patches/0001-hermes-light.patch
+        run: |
+          git -c core.autocrlf=false apply --whitespace=nowarn ../builder/patches/0001-hermes-light.patch || git apply --ignore-whitespace ../builder/patches/0001-hermes-light.patch
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
@@ -129,7 +130,8 @@ jobs:
       - name: Apply patch
         working-directory: src
         shell: bash
-        run: git apply ../builder/patches/0001-hermes-light.patch
+        run: |
+          git -c core.autocrlf=false apply --whitespace=nowarn ../builder/patches/0001-hermes-light.patch || git apply --ignore-whitespace ../builder/patches/0001-hermes-light.patch
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
