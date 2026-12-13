@@ -148,6 +148,7 @@ jobs:
         shell: bash
         run: |
           corepack enable
+          corepack prepare pnpm@12.15.0 --activate
           pnpm install --frozen-lockfile --filter "{./apps/desktop}..." --ignore-scripts
       - name: Sign per-arch MSIX before bundling
         working-directory: src

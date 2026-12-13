@@ -35,7 +35,11 @@ index 14c86e24..bd853ed3 100644
            resourcesPath: process.resourcesPath,
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 new file mode 100644
-index 00000000..e69de29b
+index 00000000..65cc3adc
+--- /dev/null
++++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
+@@ -0,0 +1 @@
++# hermes-light checker package (windows_appinstaller_update vendored for Light update checks)
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 new file mode 100644
 index 00000000..71b34f93
