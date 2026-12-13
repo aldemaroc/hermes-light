@@ -26,10 +26,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - id: v
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           tag="${{ inputs.tag }}"
           out=$(python3 scripts/quad.py "$tag" 2>/tmp/epoch.txt)
-          epoch=$(cat /tmp/epoch.txt)
+          epoch=$(cat /tmp/epoch.txt 2>/dev/null || true)
+          if [ -z "$epoch" ]; then echo "::error::quad.py failed"; cat /tmp/epoch.txt; exit 1; fi
           echo "version=${tag#v}" >> "$GITHUB_OUTPUT"
           echo "quad=$out" >> "$GITHUB_OUTPUT"
           echo "epoch=$epoch" >> "$GITHUB_OUTPUT"
