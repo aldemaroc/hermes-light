@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index a6f48d496d..59e5fddc2e 100644
+index a6f48d496d..53c3312784 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
 @@ -92,7 +92,8 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
@@ -20,6 +20,19 @@ index a6f48d496d..59e5fddc2e 100644
        ...(autoUpdateFeed ? [{ from: 'build/Update.appinstaller', to: 'Update.appinstaller' }] : [])
      ],
      ...windowsSigning()
+@@ -348,6 +350,12 @@ module.exports = {
+   }
+ }
+ 
++// hermes-light: source builds carry package.json 0.0.0; stamp the upstream release
++// version onto the config so artifact filenames and app.getVersion() are real.
++if (process.env.HERMES_RELEASE_VERSION) {
++  Object.assign(module.exports, { version: process.env.HERMES_RELEASE_VERSION })
++}
++
+ if (channelRequest) {
+   Object.assign(module.exports, { buildVersion: channelRequest.version })
+   Object.assign(module.exports.extraMetadata, {
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
 index 14c86e2408..bd853ed3de 100644
 --- a/apps/desktop/electron/main.ts
@@ -182,6 +195,36 @@ index 93e7ba4640..39a5bee0af 100644
    }[variant]
    if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
    if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
+diff --git a/scripts/bundles/release_artifacts.py b/scripts/bundles/release_artifacts.py
+index d1cea9cbfb..49a98a4495 100644
+--- a/scripts/bundles/release_artifacts.py
++++ b/scripts/bundles/release_artifacts.py
+@@ -1359,12 +1359,22 @@ def write_embedded_appinstaller(out: Path, *, tag: str, archive: str, bundle: st
+     publish_canary_appinstaller keeps beside its feed."""
+     from scripts.releases.r2 import staging_key_for
+ 
++    import os as _os
++
+     channel = release_channel(tag)
+     base = public_base.rstrip("/")
+-    feed = f"releases/win32/{channel}"
+-    artifact = staging_key_for(archive, bundle) if channel == "stable" else f"{feed}/{bundle}"
++    # hermes-light: the Light variant feeds from its own win32/light subtree, and its
++    # bundle lives as a GitHub release asset rather than an R2 staging archive.
++    variant_dir = "light/" if _os.environ.get("HERMES_DESKTOP_VARIANT") == "light" else ""
++    feed = f"releases/win32/{variant_dir}{channel}"
++    artifact_base = _os.environ.get("HERMES_LIGHT_ARTIFACT_BASE", "").rstrip("/")
++    if artifact_base:
++        artifact_uri = f"{artifact_base}/{bundle}"
++    else:
++        artifact = staging_key_for(archive, bundle) if channel == "stable" else f"{feed}/{bundle}"
++        artifact_uri = f"{base}/{artifact}"
+     write_appinstaller(out, identity=identity, publisher=publisher, version=version,
+-                       self_uri=f"{base}/{feed}/{channel}.appinstaller", artifact_uri=f"{base}/{artifact}")
++                       self_uri=f"{base}/{feed}/{channel}.appinstaller", artifact_uri=artifact_uri)
+ 
+ 
+ STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"
 diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
 index 189c0478aa..c55eb9481d 100644
 --- a/scripts/msix-shared.mjs

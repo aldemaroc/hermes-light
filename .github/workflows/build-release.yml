@@ -10,6 +10,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: build-${{ inputs.tag }}
@@ -93,7 +94,9 @@ jobs:
           HERMES_DESKTOP_VARIANT: light
           HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
           HERMES_RELEASE_EPOCH: ${{ needs.prepare.outputs.epoch }}
-          CLOUDFLARE_R2_PUBLIC_URL: https://raw.githubusercontent.com/${{ github.repository }}/${{ inputs.tag }}/feed
+          CLOUDFLARE_R2_PUBLIC_URL: https://raw.githubusercontent.com/${{ github.repository }}/feed
+          HERMES_LIGHT_ARTIFACT_BASE: https://github.com/${{ github.repository }}/releases/download/${{ inputs.tag }}
+          HERMES_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           NODE_OPTIONS: --max-old-space-size=16384
           ELECTRON_BUILDER_CACHE: ${{ github.workspace }}/.cache/eb
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
@@ -121,81 +124,33 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: builder
-      - uses: actions/checkout@v4
-        with:
-          repository: NousResearch/hermes-agent
-          ref: ${{ inputs.tag }}
-          path: src
-          fetch-depth: 1
-      - name: Apply patch
-        working-directory: src
-        shell: bash
-        run: |
-          git -c core.autocrlf=false apply --whitespace=nowarn ../builder/patches/0001-hermes-light.patch || git apply --ignore-whitespace ../builder/patches/0001-hermes-light.patch
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '26'
       - name: Download windows artifacts
         uses: actions/download-artifact@v4
         with:
           pattern: win32-*
           path: merged
           merge-multiple: true
-      - name: Stage msix files
+      - name: Collect MSIX packages
         shell: bash
         run: |
-          mkdir -p src/apps/desktop/release
-          find merged -name '*.msix' -exec cp {} src/apps/desktop/release/ \; 2>/dev/null || true
-          ls src/apps/desktop/release/
-      - name: Install builder deps
-        working-directory: src
-        shell: bash
-        run: |
-          corepack enable
-          corepack prepare pnpm@12.15.0 --activate
-          pnpm install --frozen-lockfile --filter "{./apps/desktop}..." --ignore-scripts
-      - name: Sign per-arch MSIX before bundling
-        working-directory: src
-        shell: bash
+          mkdir -p release-in
+          find merged -name '*.msix' -exec cp {} release-in/ \;
+          ls -lh release-in/
+      - name: Bundle and sign (universal msixbundle)
+        shell: pwsh
         env:
-          HERMES_LIGHT_PFX_PASSWORD: ${{ secrets.HERMES_LIGHT_CERT_PASSWORD }}
+          PFX_B64: ${{ secrets.HERMES_LIGHT_CERT_PFX_B64 }}
+          PFX_PASSWORD: ${{ secrets.HERMES_LIGHT_CERT_PASSWORD }}
         run: |
-          printf '%s' "${{ secrets.HERMES_LIGHT_CERT_PFX_B64 }}" | base64 -d > "$RUNNER_TEMP/sign.pfx"
-          find "$RUNNER_TEMP" "$HOME/.cache" -name signtool.exe 2>/dev/null | head -1
-          SIGNTOOL=$(find "$RUNNER_TEMP" "$HOME/.cache" -name signtool.exe 2>/dev/null | head -1)
-          ls apps/desktop/release/*.msix 2>/dev/null || echo "no .msix yet (will sign bundles directly)"
-      - name: Bundle MSIX (universal + per-arch)
-        working-directory: src
-        shell: bash
-        env:
-          HERMES_DESKTOP_VARIANT: light
-          HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
-          HERMES_RELEASE_EPOCH: ${{ needs.prepare.outputs.epoch }}
-        run: |
-          node scripts/stage-msixbundle.mjs --tag "${{ inputs.tag }}" --variant light --candidate 2>&1 | tail -40 || true
-          ls apps/desktop/release/*.msixbundle 2>/dev/null || ls apps/desktop/release/
-      - name: Sign bundles with local PFX
-        working-directory: src
-        shell: bash
-        env:
-          HERMES_LIGHT_PFX_PASSWORD: ${{ secrets.HERMES_LIGHT_CERT_PASSWORD }}
-        run: |
-          printf '%s' "${{ secrets.HERMES_LIGHT_CERT_PFX_B64 }}" | base64 -d > "$RUNNER_TEMP/sign.pfx"
-          SIGNTOOL=$(find "$RUNNER_TEMP" -name signtool.exe 2>/dev/null | head -1)
-          if [ -z "$SIGNTOOL" ]; then SIGNTOOL=$(find "$HOME/.cache" -name signtool.exe 2>/dev/null | head -1); fi
-          echo "signtool=$SIGNTOOL"
-          for f in apps/desktop/release/*.msix apps/desktop/release/*.msixbundle; do
-            [ -f "$f" ] || continue
-            echo "signing $f"
-            "$SIGNTOOL" sign /fd SHA256 /f "$RUNNER_TEMP/sign.pfx" /p "$HERMES_LIGHT_PFX_PASSWORD" "$f" || echo "sign failed (may already be signed): $f"
-          done
-          ls -lh apps/desktop/release/*.msix* 2>/dev/null
+          $pfx = Join-Path $env:RUNNER_TEMP 'sign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PFX_B64))
+          ./builder/scripts/bundle-msix.ps1 -ReleaseDir release-in -PfxPath $pfx -PfxPassword $env:PFX_PASSWORD -Version "${{ needs.prepare.outputs.quad }}"
       - name: Upload bundles
         uses: actions/upload-artifact@v4
         with:
           name: windows-bundles
-          path: src/apps/desktop/release/*.msixbundle
-          if-no-files-found: warn
+          path: release-in/*.msixbundle
+          if-no-files-found: error
 
   publish:
     needs: [prepare, build, bundle-windows]
@@ -206,25 +161,38 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           path: artifacts
+      - name: Collect windows bundle
+        run: |
+          mkdir -p installer-payload
+          BUNDLE=$(find artifacts -name '*.msixbundle' | head -1)
+          echo "bundle=$BUNDLE"
+          cp "$BUNDLE" installer-payload/HermesLight-win.msixbundle
+          cp installer/HermesLight-testcert.cer installer-payload/
+          ls -lh installer-payload/
       - name: Build Windows Setup.exe (NSIS)
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq nsis >/dev/null 2>&1 || true
-          mkdir -p installer-payload
-          find artifacts -name '*.msixbundle' | head -5 || true
-          cp artifacts/windows-bundles/*.msixbundle installer-payload/HermesLight-win.msixbundle 2>/dev/null || find artifacts -name '*.msixbundle' -exec cp {} installer-payload/HermesLight-win.msixbundle \; 2>/dev/null || true
-          # cert: public .cer shipped in repo root of builder (committed)
-          cp installer/HermesLight-testcert.cer installer-payload/ 2>/dev/null || echo "cer missing - Setup will fail trust step"
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq nsis
           cp installer/HermesLight-Setup.nsi installer-payload/
-          cd installer-payload && makensis -V2 HermesLight-Setup.nsi || echo "makensis failed"
-          ls -lh *.exe 2>/dev/null || true
+          cd installer-payload
+          makensis -V2 -DVERSION=${{ needs.prepare.outputs.version }} HermesLight-Setup.nsi
+          ls -lh *.exe
+          cp HermesLight-Setup-*.exe "$GITHUB_WORKSPACE/setup-out.exe"
       - name: Assemble release assets
         env:
+          FEED_BASE: https://raw.githubusercontent.com/${{ github.repository }}/feed
           TAG: ${{ inputs.tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
           QUAD: ${{ needs.prepare.outputs.quad }}
           REPO: ${{ github.repository }}
         run: |
+          mkdir -p dist-assets
+          printf '%s\n' "$FEED_BASE" > dist-assets/feed-base.txt
+          mkdir -p extra
+          if [ -f setup-out.exe ]; then cp setup-out.exe "extra/HermesLight-Setup-$VERSION.exe"; fi
           python3 scripts/assemble-release.py --tag "$TAG" --version "$VERSION" --quad "$QUAD" --repo "$REPO" --artifacts artifacts --out dist-assets
+          if [ -f "extra/HermesLight-Setup-$VERSION.exe" ]; then cp "extra/HermesLight-Setup-$VERSION.exe" dist-assets/; fi
+          ls dist-assets/*.exe dist-assets/*.msixbundle dist-assets/*.dmg dist-assets/*.AppImage 2>/dev/null || true
           ls dist-assets/ | head -60
       - name: Publish feed/ branch (subdir layout via git)
         env:
@@ -256,6 +224,13 @@ jobs:
             Linux: run the AppImage (`chmod +x` first).
 
             Update feeds live on the `feed` branch (raw.githubusercontent.com) and in this release assets.
-          files: dist-assets/**/*
+          files: |
+            dist-assets/*.msixbundle
+            dist-assets/*.msix
+            dist-assets/*.dmg
+            dist-assets/*.zip
+            dist-assets/*.AppImage
+            dist-assets/*.yml
+            dist-assets/SHA256SUMS.txt
           draft: false
           prerelease: false

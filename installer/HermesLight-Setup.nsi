@@ -2,7 +2,10 @@
 ; Elevates, trusts the signing cert, installs the bundled MSIX, done.
 Unicode True
 Name "Hermes Light"
-OutFile "HermesLight-Setup.exe"
+!ifndef VERSION
+  !define VERSION "0.0.0"
+!endif
+OutFile "HermesLight-Setup-${VERSION}.exe"
 InstallDir "$PROGRAMFILES64\Hermes Light"
 RequestExecutionLevel admin
 SilentInstall normal
