@@ -7,6 +7,11 @@ on:
         description: 'Upstream tag (e.g. v1.0.3)'
         required: true
         type: string
+      quad:
+        description: 'Optional MSIX package version override (year.hour-of-year.seconds.0). Needed for a rebuild of an already-published tag: installed clients only update to a higher package version.'
+        required: false
+        type: string
+        default: ''
 
 permissions:
   contents: write
@@ -39,7 +44,20 @@ jobs:
           set -euo pipefail
           tag="${{ inputs.tag }}"
           python3 scripts/quad.py "$tag" > /tmp/quad.txt 2>/tmp/epoch.txt
-          quad=$(head -1 /tmp/quad.txt)
+          quad_override="${{ inputs.quad }}"
+          if [ -n "$quad_override" ]; then
+            # A rebuild of a tag that already shipped: the computed quad is the
+            # tag's own, so an installed client would see no update. An explicit
+            # override must still be a valid, higher MSIX version.
+            if ! printf '%s' "$quad_override" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$'; then
+              echo "::error::quad override is not year.hour.seconds.0: $quad_override"
+              exit 1
+            fi
+            quad="$quad_override"
+            echo "using quad override $quad"
+          else
+            quad=$(head -1 /tmp/quad.txt)
+          fi
           epoch=$(head -1 /tmp/epoch.txt)
           if [ -z "$quad" ] || [ -z "$epoch" ]; then
             echo "::error::quad.py produced no version"
@@ -119,6 +137,7 @@ jobs:
           HERMES_DESKTOP_VARIANT: light
           HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
           HERMES_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          HERMES_MSIX_QUAD: ${{ needs.prepare.outputs.quad }}
           # Feed origin baked into the app: the stable GitHub raw path of the
           # `feed` branch. Installers themselves are release assets, addressed
           # absolutely via HERMES_LIGHT_ARTIFACT_BASE.
@@ -305,6 +324,12 @@ jobs:
           name: Hermes Light ${{ inputs.tag }}
           body: |
             Hermes Light — remote-only desktop client built from upstream `${{ inputs.tag }}`.
+
+            ## Highlights
+
+            - The in-app update check works on Windows without Python: the client reads the feed's `version.json` and compares it with the MSIX version baked into the build.
+            - Re-running the Setup upgrades in place instead of removing the package first.
+            - MSIX package version for this build: `${{ needs.prepare.outputs.quad }}`.
 
             **Windows** — run `HermesLight-Setup-${{ needs.prepare.outputs.version }}.exe`.
             It asks for elevation once, trusts the release certificate on this machine,

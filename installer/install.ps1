@@ -31,16 +31,12 @@ try {
     Say "certificate imported"
   }
 
-  Say "removing previous Hermes Light package (if any)"
-  try {
-    Get-AppxPackage -Name 'NousResearch.HermesLight' -ErrorAction SilentlyContinue |
-      Remove-AppxPackage -ErrorAction SilentlyContinue
-  } catch {
-    Say "previous package removal skipped: $($_.Exception.Message)"
-  }
-
   Say "installing $bundle"
-  Add-AppxPackage -Path $bundle -ErrorAction Stop
+  # Add-AppxPackage on an existing package with the same identity, publisher and
+  # signing certificate and a higher version is an in-place upgrade, which is
+  # what re-running this Setup means. Removing first left a failed install with
+  # no app at all.
+  Add-AppxPackage -Path $bundle -ForceApplicationShutdown -ErrorAction Stop
 
   $pkg = Get-AppxPackage -Name 'NousResearch.HermesLight' -ErrorAction Stop
   if (-not $pkg) { throw 'Add-AppxPackage returned without a registered package' }

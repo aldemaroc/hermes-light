@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index a6f48d496d..d9e0a7fe99 100644
+index a6f48d4..d9e0a7f 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
 @@ -92,7 +92,8 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
@@ -30,11 +30,72 @@ index a6f48d496d..d9e0a7fe99 100644
        ...(autoUpdateFeed ? [{ from: 'build/Update.appinstaller', to: 'Update.appinstaller' }] : [])
      ],
      ...windowsSigning()
+diff --git a/apps/desktop/electron/app-updater.ts b/apps/desktop/electron/app-updater.ts
+index 83d09ee..a3edf60 100644
+--- a/apps/desktop/electron/app-updater.ts
++++ b/apps/desktop/electron/app-updater.ts
+@@ -46,6 +46,8 @@ export interface AppInstallerCheck {
+   availability?: string
+   error?: string
+   sourceUri?: string
++  /** Release tag the feed advertises, when the check read one. */
++  latestTag?: string
+ }
+ 
+ /**
+@@ -74,7 +76,13 @@ export async function checkAppInstallerUpdate(runner: PayloadPythonRunner): Prom
+ }
+ 
+ export function parseCheckOutput(code: number, stdout: string): AppInstallerCheck {
+-  let parsed: { available?: boolean | null; availability?: string; error?: string; source_uri?: string } | null = null
++  let parsed: {
++    available?: boolean | null
++    availability?: string
++    error?: string
++    source_uri?: string
++    latest_tag?: string
++  } | null = null
+ 
+   try {
+     parsed = stdout.trim() ? JSON.parse(stdout) : null
+@@ -87,7 +95,8 @@ export function parseCheckOutput(code: number, stdout: string): AppInstallerChec
+       available: parsed.available,
+       availability: parsed.availability,
+       error: parsed.error,
+-      sourceUri: parsed.source_uri
++      sourceUri: parsed.source_uri,
++      latestTag: typeof parsed.latest_tag === 'string' && parsed.latest_tag.trim() !== '' ? parsed.latest_tag.trim() : undefined
+     }
+   }
+ 
+diff --git a/apps/desktop/electron/install-stamp.ts b/apps/desktop/electron/install-stamp.ts
+index d261f9f..182214b 100644
+--- a/apps/desktop/electron/install-stamp.ts
++++ b/apps/desktop/electron/install-stamp.ts
+@@ -97,6 +97,18 @@ export interface InstallStamp {
+   signedDmg?: true
+   /** Pinned release tag; null for channel builds, one-offs and bootstrap. */
+   tag: string | null
++  /**
++   * The native MSIX version (year.hour-of-year.seconds.0) of this artifact, on
++   * Light Windows builds that carry it. `baseVersion`/`displayVersion` are the
++   * human version (1.0.3), which is not what the App Installer compares.
++   */
++  packageVersion?: string
++  /**
++   * The update feed origin baked at build time (Light only). The in-process
++   * check reads its descriptor directly, so it does not depend on
++   * `updates.desktop_feed_base_url` in the user's config.
++   */
++  feedBaseUrl?: string
+ }
+ 
+ declare const __HERMES_INSTALL_STAMP__: InstallStamp
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 14c86e2408..bd853ed3de 100644
+index 14c86e2..b84d105 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -3409,13 +3409,14 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
+@@ -3409,15 +3409,17 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
      }
  
      if (appInstallerMod) {
@@ -52,9 +113,227 @@ index 14c86e2408..bd853ed3de 100644
 +          module: 'hermes_cli.windows_appinstaller_update', pythonPath: payload ? payloadPythonPath(payload) : path.join(process.resourcesPath, 'hermes-light-checker'),
            env: process.env, channel: resolveUpdaterChannelFromStamp(), light: isLightVariant(),
            feedBaseUrl: resolveDesktopFeedBaseUrl(), identityName: PRODUCT_IDENTITY.msixAppIdWithOrg,
++          packageVersion: INSTALL_STAMP?.packageVersion,
            resourcesPath: process.resourcesPath,
+           appVersion: INSTALL_STAMP?.channelBuild?.windowsVersion ?? app.getVersion(),
+           log: rememberLog, teardownBundledBackend: handoff.teardown, restoreBundledBackend: handoff.restore,
+@@ -3556,7 +3558,10 @@ async function resolveCheckoutUpdateStrategy(): Promise<CheckoutStrategy> {
+  * source.
+  */
+ function resolveDesktopFeedBaseUrl(): string {
+-  return resolveFeedBaseUrl(readUpdatesFeedBaseFromConfig(path.join(HERMES_HOME, 'config.yaml')))
++  // The artifact carries the feed origin it was built against (Light). Prefer it
++  // over the config override: with neither, the check has no URL to read and
++  // apply() degrades to the manual "install the new release" card.
++  return resolveFeedBaseUrl(INSTALL_STAMP?.feedBaseUrl ?? readUpdatesFeedBaseFromConfig(path.join(HERMES_HOME, 'config.yaml')))
+ }
+ 
+ /** The updater channel from the baked install stamp ('canary' vs 'stable'). */
+diff --git a/apps/desktop/electron/updater/app-installer-client.ts b/apps/desktop/electron/updater/app-installer-client.ts
+index 5394fe0..a2f9ba5 100644
+--- a/apps/desktop/electron/updater/app-installer-client.ts
++++ b/apps/desktop/electron/updater/app-installer-client.ts
+@@ -8,6 +8,7 @@ import { runAppInstallerChecker } from '../appinstaller-checker'
+ import { AppInstallerStrategy, type AppInstallerStrategyDeps, createChannelAppInstallerStrategy } from './app-installer'
+ import type { ChannelTarget } from './channel'
+ import { verifyPreparedChannelInstaller } from './channel-windows-host'
++import { lightFeedCheck } from './light-feed-check'
+ import { readAppInstallerMainEntry, stageMsixPackage, stageMsixScript } from './msix-stage'
+ import { registerUpdateRelaunch, type RelaunchRegistration } from './relaunch'
+ import { startUpdateRelaunchWaiter } from './relaunch-waiter'
+@@ -22,6 +23,8 @@ export interface AppInstallerClientDeps {
+   channel: string
+   light: boolean
+   feedBaseUrl: string
++  /** The MSIX quad baked into this artifact; Light compares against it. */
++  packageVersion?: string
+   identityName: string
+   resourcesPath: string
+   appVersion: string
+@@ -32,14 +35,31 @@ export interface AppInstallerClientDeps {
+ }
+ 
+ export function createAppInstallerStrategy(deps: AppInstallerClientDeps, target?: ChannelTarget): AppInstallerStrategy {
++  // Light ships no payload Python, so it cannot ask the OS through the vendored
++  // winrt checker. It reads the feed's own version document instead; the App
++  // Installer still owns the swap on apply.
++  const readsFeedItself = deps.light && deps.feedBaseUrl !== '' && Boolean(deps.packageVersion)
++
++  const run: AppInstallerStrategyDeps['run'] = readsFeedItself
++    ? async () => {
++        deps.log('[app-installer] checking the feed directly (light, no payload python)')
++
++        return lightFeedCheck({
++          feedBaseUrl: deps.feedBaseUrl,
++          channel: deps.channel,
++          packageVersion: deps.packageVersion
++        })
++      }
++    : (python, module) =>
++        runAppInstallerChecker(python, module, {
++          env: { ...deps.env, PYTHONPATH: deps.pythonPath },
++          onStderr: stderr => console.error(`[app-installer] checker stderr: ${stderr.slice(0, 400)}`)
++        })
++
+   const strategyDeps: AppInstallerStrategyDeps = {
+     python: deps.python,
+     module: deps.module,
+-    run: (python, module) =>
+-      runAppInstallerChecker(python, module, {
+-        env: { ...deps.env, PYTHONPATH: deps.pythonPath },
+-        onStderr: stderr => console.error(`[app-installer] checker stderr: ${stderr.slice(0, 400)}`)
+-      }),
++    run,
+     channel: deps.channel,
+     light: deps.light,
+     feedBaseUrl: deps.feedBaseUrl,
+diff --git a/apps/desktop/electron/updater/app-installer.ts b/apps/desktop/electron/updater/app-installer.ts
+index 0654f59..141228b 100644
+--- a/apps/desktop/electron/updater/app-installer.ts
++++ b/apps/desktop/electron/updater/app-installer.ts
+@@ -86,6 +86,9 @@ export function appInstallerCheckToStatus(check: AppInstallerCheck, appVersion:
+     updateAvailable: check.available ?? undefined,
+     // null = unknown (checker unavailable) — surface honestly, never "no update".
+     error: check.available === null ? check.error || 'update check unavailable' : undefined,
++    // Names the release the changelog is read from; without it the dialog falls
++    // back to the repository's newest release, which may not be this one.
++    latestTag: check.latestTag,
+     fetchedAt: Date.now()
+   }
+ }
+@@ -414,7 +417,7 @@ export class AppInstallerStrategy {
+   }
+ }
+ 
+-function newerWindowsVersion(target: string, current: string): boolean {
++export function newerWindowsVersion(target: string, current: string): boolean {
+   const parse = (version: string): number[] => {
+     if (!/^\d+\.\d+\.\d+\.\d+$/.test(version)) {
+       throw new Error('Windows channel updates require native numeric versions')
+diff --git a/apps/desktop/electron/updater/light-feed-check.ts b/apps/desktop/electron/updater/light-feed-check.ts
+new file mode 100644
+index 0000000..d0aa90a
+--- /dev/null
++++ b/apps/desktop/electron/updater/light-feed-check.ts
+@@ -0,0 +1,116 @@
++/**
++ * light-feed-check.ts
++ *
++ * The Light variant's update check, run in process.
++ *
++ * Light ships no Python payload, so the app-installer strategy's OS query
++ * (`hermes_cli/windows_appinstaller_update.py`, which needs the `winrt`
++ * projection) cannot run there: spawning the machine's `python` either finds
++ * nothing, finds the Microsoft Store alias stub, finds a Python older than 3.11
++ * (the runner passes `-P`), or finds one without pywinrt. Every one of those
++ * ends as `available: null`, and the user reads "Couldn't check for updates"
++ * with no way to learn why — the checker's stderr goes to a console a packaged
++ * app does not have.
++ *
++ * So Light compares versions itself: read the feed's `version.json`, compare its
++ * MSIX quad with the quad baked into this artifact, and answer the same JSON
++ * contract the Python checker answers. `AppInstallerStrategy` needs no branch of
++ * its own, and the App Installer still owns the swap on apply.
++ *
++ * The contract and its exit codes mirror `windows_appinstaller_update.py`:
++ *   0  a boolean `available` came back (true = newer package on the feed)
++ *   1  unknown, with `available: null` and an `error`
++ */
++
++import { win32AppInstallerFeedPath } from '../app-updater'
++import type { AppInstallerCheckResult } from '../appinstaller-checker'
++
++import { newerWindowsVersion } from './app-installer'
++
++const WINDOWS_QUAD_RE = /^\d+\.\d+\.\d+\.\d+$/
++
++export const LIGHT_FEED_CHECK_TIMEOUT_MS = 8_000
++
++/** The feed document the check reads: published next to the descriptor. */
++export interface LightFeedVersion {
++  /** Human release version, e.g. `1.0.4`. */
++  version?: string
++  /** Native MSIX package version, e.g. `2026.8345.1530.0`. */
++  quad?: string
++  /** Release tag, e.g. `v1.0.4`; the changelog is keyed on it. */
++  tag?: string
++}
++
++export interface LightFeedCheckDeps {
++  feedBaseUrl: string
++  channel: string
++  /** The quad stamped into this artifact; an absent stamp cannot be compared. */
++  packageVersion: string | undefined
++  fetchImpl?: typeof fetch
++  timeoutMs?: number
++}
++
++/** `<feed>/releases/win32/light/<channel>/version.json`, beside the descriptor. */
++export function lightFeedVersionUrl(feedBaseUrl: string, channel: string): string {
++  return `${feedBaseUrl.replace(/\/+$/, '')}/${win32AppInstallerFeedPath(channel, true)}version.json`
++}
++
++/** The same feed's descriptor, reported back as the source a caller may stage. */
++export function lightFeedDescriptorUrl(feedBaseUrl: string, channel: string): string {
++  return `${feedBaseUrl.replace(/\/+$/, '')}/${win32AppInstallerFeedPath(channel, true)}${channel}.appinstaller`
++}
++
++function unknown(error: string): AppInstallerCheckResult {
++  return { code: 1, stdout: JSON.stringify({ available: null, error }) }
++}
++
++/**
++ * Compare the feed's package version with this artifact's. Resolves (never
++ * rejects) with the checker contract: an unreachable or unusable feed is an
++ * honest unknown, never a fake "no updates".
++ */
++export async function lightFeedCheck(deps: LightFeedCheckDeps): Promise<AppInstallerCheckResult> {
++  const installed = (deps.packageVersion ?? '').trim()
++
++  if (!WINDOWS_QUAD_RE.test(installed)) {
++    return unknown('this build carries no MSIX package version to compare against')
++  }
++
++  const url = lightFeedVersionUrl(deps.feedBaseUrl, deps.channel)
++  const fetchImpl = deps.fetchImpl ?? fetch
++
++  let doc: LightFeedVersion | null
++
++  try {
++    const response = await fetchImpl(url, {
++      headers: { Accept: 'application/json' },
++      signal: AbortSignal.timeout(deps.timeoutMs ?? LIGHT_FEED_CHECK_TIMEOUT_MS)
++    })
++
++    if (!response.ok) {
++      return unknown(`feed answered ${response.status} for ${url}`)
++    }
++
++    doc = (await response.json()) as LightFeedVersion | null
++  } catch (error) {
++    return unknown(`feed check failed: ${(error as Error).message}`)
++  }
++
++  const quad = typeof doc?.quad === 'string' ? doc.quad.trim() : ''
++
++  if (!WINDOWS_QUAD_RE.test(quad)) {
++    return unknown(`feed published no usable package version at ${url}`)
++  }
++
++  const tag = typeof doc?.tag === 'string' && doc.tag.trim() !== '' ? doc.tag.trim() : undefined
++
++  return {
++    code: 0,
++    stdout: JSON.stringify({
++      available: newerWindowsVersion(quad, installed),
++      availability: newerWindowsVersion(quad, installed) ? 'Available' : 'NoUpdates',
++      source_uri: lightFeedDescriptorUrl(deps.feedBaseUrl, deps.channel),
++      ...(tag ? { latest_tag: tag } : {})
++    })
++  }
++}
 diff --git a/apps/desktop/scripts/before-build.mjs b/apps/desktop/scripts/before-build.mjs
-index faab80aff4..51af0b7e7b 100644
+index faab80a..51af0b7 100644
 --- a/apps/desktop/scripts/before-build.mjs
 +++ b/apps/desktop/scripts/before-build.mjs
 @@ -147,9 +147,8 @@ function writeMsixExtensions() {
@@ -71,14 +350,14 @@ index faab80aff4..51af0b7e7b 100644
    <uap3:AppExtension
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 new file mode 100644
-index 0000000000..65cc3adc98
+index 0000000..65cc3ad
 --- /dev/null
 +++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 @@ -0,0 +1 @@
 +# hermes-light checker package (windows_appinstaller_update vendored for Light update checks)
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 new file mode 100644
-index 0000000000..71b34f9350
+index 0000000..71b34f9
 --- /dev/null
 +++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 @@ -0,0 +1,96 @@
@@ -179,7 +458,7 @@ index 0000000000..71b34f9350
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/apps/desktop/scripts/write-build-stamp.mjs b/apps/desktop/scripts/write-build-stamp.mjs
-index 93e7ba4640..39a5bee0af 100644
+index 93e7ba4..def7680 100644
 --- a/apps/desktop/scripts/write-build-stamp.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.mjs
 @@ -260,7 +260,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
@@ -192,8 +471,37 @@ index 93e7ba4640..39a5bee0af 100644
    }[variant]
    if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
    if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
+@@ -268,6 +269,20 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+   if (bundled && !payload?.runtime?.commands?.hermes) {
+     throw new Error('PM payload has no completed launch contract; stage the bundle before packaging')
+   }
++  // hermes-light: Light ships no Python payload, so the update path cannot ask
++  // the OS on its own. Stamp the MSIX quad (the human version in `tag` is not
++  // it, and `app.getVersion()` reports the latter) plus the feed origin the app
++  // composes `<base>/win32/<variant><channel>/…` against — which is why the
++  // base carries the `releases/` segment the release scripts publish under.
++  const lightUpdateFacts =
++    variant === 'light'
++      ? {
++          ...(env.HERMES_MSIX_QUAD ? { packageVersion: String(env.HERMES_MSIX_QUAD) } : {}),
++          ...(env.CLOUDFLARE_R2_PUBLIC_URL
++            ? { feedBaseUrl: `${String(env.CLOUDFLARE_R2_PUBLIC_URL).replace(/\/+$/, '')}/releases` }
++            : {})
++        }
++      : {}
+   return {
+     ...base,
+     payload: variant === "store" ? "bundled" : variant || "bootstrap",
+@@ -275,6 +290,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+ 
+     updateMechanism: commitBuild ? 'external' : updateMechanism,
+     tag: channelBuild?.receiverCandidate ? channelBuild.releaseTag : env.HERMES_PAYLOAD_TAG || null,
++    ...lightUpdateFacts,
+     ...(bundleEnv ? { bundleEnv } : {}),
+     ...(bundled ? { runtime: payload.runtime } : {})
+   }
 diff --git a/scripts/bundles/release_artifacts.py b/scripts/bundles/release_artifacts.py
-index d1cea9cbfb..49a98a4495 100644
+index d1cea9c..49a98a4 100644
 --- a/scripts/bundles/release_artifacts.py
 +++ b/scripts/bundles/release_artifacts.py
 @@ -1359,12 +1359,22 @@ def write_embedded_appinstaller(out: Path, *, tag: str, archive: str, bundle: st
@@ -223,7 +531,7 @@ index d1cea9cbfb..49a98a4495 100644
  
  STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"
 diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
-index 189c0478aa..c55eb9481d 100644
+index 189c047..c55eb94 100644
 --- a/scripts/msix-shared.mjs
 +++ b/scripts/msix-shared.mjs
 @@ -269,7 +269,8 @@ export const EMBEDDED_APPINSTALLER_PATH = 'app\\resources\\Update.appinstaller'

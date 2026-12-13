@@ -32,6 +32,10 @@ License: GPL v3 (same as upstream desktop). Not affiliated with Nous Research.
 
 ## Update feeds
 
+The Windows in-app check currently fails on machines without a system Python:
+see [`docs/update-check.md`](docs/update-check.md) for the root cause and the
+planned fix before touching the Light update path.
+
 Windows and Linux builds poll this repository for new versions.
 
 - Feed descriptors live on the `feed` branch, served via

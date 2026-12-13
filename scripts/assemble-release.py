@@ -16,6 +16,7 @@ feed branch. The App Installer descriptor does the same for the MSIX bundle.
 """
 import argparse
 import base64
+import datetime
 import hashlib
 import json
 import pathlib
@@ -144,6 +145,20 @@ def main():
             publisher=publisher,
             bundle_uri=f"{asset_base}/{bundle.name}",
         )
+        # The app reads this to decide whether an update exists: the descriptor
+        # carries only the native MSIX version, and the changelog needs the tag.
+        # Same directory as the descriptor, so one base URL serves both.
+        version_doc = {
+            "version": args.version,
+            "quad": args.quad,
+            "tag": args.tag,
+            "releasedAt": datetime.datetime.now(datetime.timezone.utc)
+            .replace(microsecond=0)
+            .isoformat()
+            .replace("+00:00", "Z"),
+        }
+        (win_dir / "version.json").write_text(json.dumps(version_doc, indent=2) + "\n", encoding="utf-8")
+        print(f"version feed -> {version_doc}")
         print(f"windows feed -> {bundle.name}")
 
     dmg = pick(files, "mac-arm64", ".dmg") or pick(files, ".dmg")
