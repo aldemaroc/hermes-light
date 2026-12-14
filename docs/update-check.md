@@ -53,6 +53,45 @@ packaged app with no console, and nothing writes it to disk.
   (`stage-msix-update.ps1`, `StagePackageByUriAsync`) and the relaunch waiter is
   detached native code.
 
+## Cross-origin descriptor: the origin mismatch card
+
+Symptom, after the Python fix shipped:
+
+```
+Downloading and staging the Hermes update.
+App Installer MainBundle URI origin mismatch
+(@url:`https://github.com` !== @url:`https://raw.githubusercontent.com`)
+```
+
+The message is ours, not Windows': `checkAppInstallerMainEntry`
+(`apps/desktop/electron/updater/msix-stage.ts`) refuses a `MainBundle.Uri` whose
+origin differs from the descriptor's, and WinRT is never reached, so the stager
+never runs. Our layout is cross-origin by construction: the descriptor lives on
+`raw.githubusercontent.com/<repo>/feed/…` and the package is a release asset on
+`github.com/<repo>/releases/download/…`.
+
+Fixed by patching that guard: a package URI is accepted when it is on the feed's
+origin **or** on the release assets of the repository serving the descriptor
+(`descriptorReleaseAssetBase` derives the prefix from the raw URL
+`/<owner>/<repo>/…`). Anything else, including another repository's release
+assets, a sibling path such as `/raw/`, or a foreign host, is still rejected, and
+`Name`/`Publisher`/quad are still checked. Tests:
+`msix-stage.test.ts`, "accepts a release asset of the repository that serves the
+descriptor from raw".
+
+Two consequences worth knowing:
+
+- The in-app apply now stages from `github.com`, which 302s to
+  `release-assets.githubusercontent.com`. `StagePackageByUriAsync` takes a
+  package URI directly, no descriptor, so App Installer's own HTTP rules do not
+  apply on this path.
+- The OS `OnLaunch` path still reads the cross-origin descriptor, and
+  `raw.githubusercontent.com` serves it as `text/plain; charset=utf-8` while
+  Microsoft requires `application/appinstaller` plus a correct `Content-Length`.
+  Silent OS updates remain unproven until a real cycle shows up clean in
+  `Microsoft-Windows-AppXDeploymentServer/Operational`. Hosting descriptor and
+  package on one origin we configure (`feed.<domain>`, e.g. R2) settles both.
+
 ## Planned change
 
 Implemented as follows (the feed now also carries `version.json` beside the

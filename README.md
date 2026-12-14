@@ -6,11 +6,12 @@ Every upstream stable tag gets a matching GitHub Release here with installers fo
 
 ## Differences from upstream
 
-Only three local patches, applied at build time (see `patches/`):
+Only four local patches, applied at build time (see `patches/`):
 
 1. Windows Copilot-key extension (`CopilotKeyProvider`) enabled for the Light variant, so **Hermes Light** appears in Settings > Personalization > Copilot key.
 2. Sideload auto-update enabled for Light (`.appinstaller` embedded in the MSIX).
 3. Update feeds point at this repo instead of Nous Research's R2.
+4. The App Installer staging guard accepts a package on the descriptor repository's release assets, not only on the descriptor's own origin: our descriptor is served from a `raw.githubusercontent.com` branch and the bundle from `github.com/releases/download`, which upstream rejects as cross-origin.
 
 ## Install
 
@@ -31,10 +32,6 @@ Desktop builds check this repository for newer versions (`light.yml` / `light-ca
 License: GPL v3 (same as upstream desktop). Not affiliated with Nous Research.
 
 ## Update feeds
-
-The Windows in-app check currently fails on machines without a system Python:
-see [`docs/update-check.md`](docs/update-check.md) for the root cause and the
-planned fix before touching the Light update path.
 
 Windows and Linux builds poll this repository for new versions.
 

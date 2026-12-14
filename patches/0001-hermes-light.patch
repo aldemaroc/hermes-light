@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index a6f48d4..d9e0a7f 100644
+index a6f48d49..d9e0a7fe 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
 @@ -92,7 +92,8 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
@@ -31,7 +31,7 @@ index a6f48d4..d9e0a7f 100644
      ],
      ...windowsSigning()
 diff --git a/apps/desktop/electron/app-updater.ts b/apps/desktop/electron/app-updater.ts
-index 83d09ee..a3edf60 100644
+index 83d09ee3..a3edf609 100644
 --- a/apps/desktop/electron/app-updater.ts
 +++ b/apps/desktop/electron/app-updater.ts
 @@ -46,6 +46,8 @@ export interface AppInstallerCheck {
@@ -69,7 +69,7 @@ index 83d09ee..a3edf60 100644
    }
  
 diff --git a/apps/desktop/electron/install-stamp.ts b/apps/desktop/electron/install-stamp.ts
-index d261f9f..182214b 100644
+index d261f9fc..182214bb 100644
 --- a/apps/desktop/electron/install-stamp.ts
 +++ b/apps/desktop/electron/install-stamp.ts
 @@ -97,6 +97,18 @@ export interface InstallStamp {
@@ -92,7 +92,7 @@ index d261f9f..182214b 100644
  
  declare const __HERMES_INSTALL_STAMP__: InstallStamp
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 14c86e2..b84d105 100644
+index 602ef959..c4e41b5e 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
 @@ -3409,15 +3409,17 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
@@ -130,7 +130,7 @@ index 14c86e2..b84d105 100644
  
  /** The updater channel from the baked install stamp ('canary' vs 'stable'). */
 diff --git a/apps/desktop/electron/updater/app-installer-client.ts b/apps/desktop/electron/updater/app-installer-client.ts
-index 5394fe0..a2f9ba5 100644
+index 5394fe09..a2f9ba51 100644
 --- a/apps/desktop/electron/updater/app-installer-client.ts
 +++ b/apps/desktop/electron/updater/app-installer-client.ts
 @@ -8,6 +8,7 @@ import { runAppInstallerChecker } from '../appinstaller-checker'
@@ -188,7 +188,7 @@ index 5394fe0..a2f9ba5 100644
      light: deps.light,
      feedBaseUrl: deps.feedBaseUrl,
 diff --git a/apps/desktop/electron/updater/app-installer.ts b/apps/desktop/electron/updater/app-installer.ts
-index 0654f59..141228b 100644
+index 0654f591..141228bb 100644
 --- a/apps/desktop/electron/updater/app-installer.ts
 +++ b/apps/desktop/electron/updater/app-installer.ts
 @@ -86,6 +86,9 @@ export function appInstallerCheckToStatus(check: AppInstallerCheck, appVersion:
@@ -212,7 +212,7 @@ index 0654f59..141228b 100644
        throw new Error('Windows channel updates require native numeric versions')
 diff --git a/apps/desktop/electron/updater/light-feed-check.ts b/apps/desktop/electron/updater/light-feed-check.ts
 new file mode 100644
-index 0000000..d0aa90a
+index 00000000..d0aa90a2
 --- /dev/null
 +++ b/apps/desktop/electron/updater/light-feed-check.ts
 @@ -0,0 +1,116 @@
@@ -332,8 +332,119 @@ index 0000000..d0aa90a
 +    })
 +  }
 +}
+diff --git a/apps/desktop/electron/updater/msix-stage.test.ts b/apps/desktop/electron/updater/msix-stage.test.ts
+index 3bd1e116..0b40aa8a 100644
+--- a/apps/desktop/electron/updater/msix-stage.test.ts
++++ b/apps/desktop/electron/updater/msix-stage.test.ts
+@@ -37,6 +37,19 @@ const CANARY_ENTRY: AppInstallerMainEntry = {
+   uri: 'https://updates.example/releases/win32/canary/HermesBundled-26.1201.2.4413-win.msixbundle'
+ }
+ 
++// hermes-light serves its descriptor from a raw branch and its package as a release asset: two
++// origins by construction, the case the allowlist exists for.
++const LIGHT_FEED_URL =
++  'https://raw.githubusercontent.com/aldemaroc/hermes-light/feed/releases/win32/light/stable/stable.appinstaller'
++
++const LIGHT_ENTRY: AppInstallerMainEntry = {
++  kind: 'MainBundle',
++  name: 'NousResearch.HermesLight',
++  publisher: 'CN=Nous Research Inc., O=Nous Research Inc., L=Austin, S=Texas, C=US',
++  version: '2026.8343.24.0',
++  uri: 'https://github.com/aldemaroc/hermes-light/releases/download/v1.0.4/HermesLight-2026.8343.24.0-win.msixbundle'
++}
++
+ const canaryReader = async (): Promise<NativeCommandResult> => ({ stdout: JSON.stringify(CANARY_ENTRY), stderr: '' })
+ 
+ const tempDirs: string[] = []
+@@ -79,6 +92,22 @@ describe('checkAppInstallerMainEntry', () => {
+       /Unexpected App Installer main entry/
+     )
+   })
++
++  it('accepts a release asset of the repository that serves the descriptor from raw', () => {
++    expect(checkAppInstallerMainEntry(LIGHT_ENTRY, LIGHT_FEED_URL, 'NousResearch.HermesLight')).toEqual(LIGHT_ENTRY)
++  })
++
++  it('rejects a release asset from another repository or a path outside releases/download', () => {
++    const rejected = [
++      'https://github.com/evil/hermes-light/releases/download/v1.0.4/HermesLight-2026.8343.24.0-win.msixbundle',
++      'https://github.com/aldemaroc/hermes-light/raw/v1.0.4/HermesLight-2026.8343.24.0-win.msixbundle',
++      'https://evil.example/HermesLight-2026.8343.24.0-win.msixbundle'
++    ]
++
++    for (const uri of rejected) {
++      expect(() => checkAppInstallerMainEntry({ ...LIGHT_ENTRY, uri }, LIGHT_FEED_URL)).toThrow(/origin mismatch/)
++    }
++  })
+ })
+ 
+ describe('readAppInstallerMainEntry', () => {
+diff --git a/apps/desktop/electron/updater/msix-stage.ts b/apps/desktop/electron/updater/msix-stage.ts
+index d8071ef1..5e87fb9a 100644
+--- a/apps/desktop/electron/updater/msix-stage.ts
++++ b/apps/desktop/electron/updater/msix-stage.ts
+@@ -145,9 +145,49 @@ function assertWindowsQuad(version: string): void {
+   }
+ }
+ 
++/**
++ * hermes-light: a descriptor served from `raw.githubusercontent.com/<owner>/<repo>/…` names its
++ * package as a release asset on `github.com/<owner>/<repo>/releases/download/…`, which is a
++ * different origin by construction. Return that repository's release-asset prefix, or null for a
++ * descriptor hosted anywhere else.
++ */
++export function descriptorReleaseAssetBase(descriptorUrl: string): string | null {
++  const url = new URL(descriptorUrl)
++
++  if (url.hostname !== 'raw.githubusercontent.com') {
++    return null
++  }
++
++  const [owner, repo] = url.pathname.split('/').filter((part: string): boolean => part !== '')
++
++  if (!owner || !repo) {
++    return null
++  }
++
++  return `https://github.com/${owner}/${repo}/releases/download/`.toLowerCase()
++}
++
++/**
++ * Whether `packageUri` may be staged for the descriptor at `descriptorUrl`: the feed's own origin,
++ * or the release assets of the repository that serves the descriptor.
++ */
++export function packageUriOnFeedOrigin(packageUri: string, descriptorUrl: string): boolean {
++  const descriptor = channelPublicBase(descriptorUrl)
++  const pkg = channelPublicBase(packageUri)
++
++  if (new URL(pkg).origin === new URL(descriptor).origin) {
++    return true
++  }
++
++  const releaseBase = descriptorReleaseAssetBase(descriptor)
++
++  return releaseBase !== null && pkg.toLowerCase().startsWith(releaseBase)
++}
++
+ /**
+  * Authority-check the descriptor's MainBundle/MainPackage before WinRT touches its URI: required
+- * attributes, a native quad version, a package URI on the feed's origin, and the installed identity.
++ * attributes, a native quad version, a package URI on the feed's origin (or, for hermes-light, on
++ * the descriptor repository's release assets), and the installed identity.
+  */
+ export function checkAppInstallerMainEntry(
+   entry: AppInstallerMainEntry,
+@@ -173,7 +213,7 @@ export function checkAppInstallerMainEntry(
+   const feedOrigin = new URL(channelPublicBase(descriptorUrl)).origin
+   const packageUrl = new URL(channelPublicBase(uri))
+ 
+-  if (packageUrl.origin !== feedOrigin) {
++  if (!packageUriOnFeedOrigin(uri, descriptorUrl)) {
+     throw new Error(`App Installer ${kind} URI origin mismatch (${packageUrl.origin} !== ${feedOrigin})`)
+   }
+ 
 diff --git a/apps/desktop/scripts/before-build.mjs b/apps/desktop/scripts/before-build.mjs
-index faab80a..51af0b7 100644
+index faab80af..51af0b7e 100644
 --- a/apps/desktop/scripts/before-build.mjs
 +++ b/apps/desktop/scripts/before-build.mjs
 @@ -147,9 +147,8 @@ function writeMsixExtensions() {
@@ -350,14 +461,14 @@ index faab80a..51af0b7 100644
    <uap3:AppExtension
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 new file mode 100644
-index 0000000..65cc3ad
+index 00000000..65cc3adc
 --- /dev/null
 +++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
 @@ -0,0 +1 @@
 +# hermes-light checker package (windows_appinstaller_update vendored for Light update checks)
 diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 new file mode 100644
-index 0000000..71b34f9
+index 00000000..71b34f93
 --- /dev/null
 +++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
 @@ -0,0 +1,96 @@
@@ -458,7 +569,7 @@ index 0000000..71b34f9
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/apps/desktop/scripts/write-build-stamp.mjs b/apps/desktop/scripts/write-build-stamp.mjs
-index 93e7ba4..def7680 100644
+index 93e7ba46..def7680a 100644
 --- a/apps/desktop/scripts/write-build-stamp.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.mjs
 @@ -260,7 +260,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
@@ -501,7 +612,7 @@ index 93e7ba4..def7680 100644
      ...(bundled ? { runtime: payload.runtime } : {})
    }
 diff --git a/scripts/bundles/release_artifacts.py b/scripts/bundles/release_artifacts.py
-index d1cea9c..49a98a4 100644
+index d1cea9cb..49a98a44 100644
 --- a/scripts/bundles/release_artifacts.py
 +++ b/scripts/bundles/release_artifacts.py
 @@ -1359,12 +1359,22 @@ def write_embedded_appinstaller(out: Path, *, tag: str, archive: str, bundle: st
@@ -531,7 +642,7 @@ index d1cea9c..49a98a4 100644
  
  STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"
 diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
-index 189c047..5bb0a8e 100644
+index 189c0478..5bb0a8e7 100644
 --- a/scripts/msix-shared.mjs
 +++ b/scripts/msix-shared.mjs
 @@ -269,7 +269,8 @@ export const EMBEDDED_APPINSTALLER_PATH = 'app\\resources\\Update.appinstaller'
