@@ -328,6 +328,7 @@ jobs:
             ## Highlights
 
             - The in-app update check works on Windows without Python: the client reads the feed's `version.json` and compares it with the MSIX version baked into the build.
+            - Windows updates apply again: the staging guard now accepts the package on this repository's release assets, so a descriptor served from the raw feed no longer fails with `MainBundle URI origin mismatch`.
             - Re-running the Setup upgrades in place instead of removing the package first.
             - MSIX package version for this build: `${{ needs.prepare.outputs.quad }}`.
 
