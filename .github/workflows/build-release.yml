@@ -287,6 +287,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+          # The component payload is downloaded separately and embedded into the
+          # Setup; letting the generic download pick it up copies the 33 MB zip
+          # into the release assets as well.
+          pattern: |
+            !installer-components
 
       - uses: actions/download-artifact@v4
         with:
