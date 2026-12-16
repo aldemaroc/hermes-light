@@ -17,6 +17,23 @@ Only four local patches, applied at build time (see `patches/`):
 
 Windows: download `HermesLight-Setup-<version>.exe` from the latest release and run it. It asks for elevation once, trusts the signing certificate on this machine, installs the MSIX and registers for automatic updates.
 
+The same Setup offers two optional prerequisites, both unchecked-safe to skip:
+
+| Component | Why | Installs as |
+|---|---|---|
+| Git for Windows | `device="user"` runs commands through the Git Bash that ships with it | machine-wide, silent, needs the Setup's elevation |
+| cua-driver | drives the desktop through computer use | per-user, dispatched into the interactive session |
+
+Each one offers the payload pinned into that Setup (offline, default) or the
+latest release fetched during setup. Everything is verified before use: Git by
+the SHA-256 published in its release body plus its Authenticode signature,
+cua-driver by `SHA256SUMS`, the Sigstore bundle and its signature, and both by
+the contract Hermes itself enforces (the cua-driver floor and MCP flags are read
+from the agent source at the built tag, never hardcoded here).
+`installer/components.lock.json`, attached to each release, records exactly
+which versions went in. Silent installs take the pinned payload for both;
+`/NOGIT` and `/NOCUA` skip one.
+
 macOS: open the `.dmg`, drag Hermes Light to Applications. First launch may warn about an untrusted developer; right-click the app and choose Open once.
 
 Linux: run the AppImage (`chmod +x` first).

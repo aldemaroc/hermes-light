@@ -35,6 +35,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       quad: ${{ steps.v.outputs.quad }}
       epoch: ${{ steps.v.outputs.epoch }}
+      source_commit: ${{ steps.src.outputs.source_commit }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -71,6 +72,29 @@ jobs:
             echo "epoch=$epoch"
           } >> "$GITHUB_OUTPUT"
           echo "tag=$tag version=$version quad=$quad epoch=$epoch"
+
+      - id: src
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # The stamp's commit names the source the app was built from. In this
+          # fork $GITHUB_SHA is the builder's own commit, which does not exist
+          # upstream: the version screen would link to a 404 and the first-run
+          # agent install would pin a commit the official repo never had.
+          ref="repos/NousResearch/hermes-agent/git/ref/tags/${{ inputs.tag }}"
+          sha=$(gh api "$ref" --jq '.object.sha')
+          kind=$(gh api "$ref" --jq '.object.type')
+          if [ "$kind" = "tag" ]; then
+            # Annotated tag: the ref points at the tag object, not the commit.
+            sha=$(gh api "repos/NousResearch/hermes-agent/git/tags/$sha" --jq '.object.sha')
+          fi
+          if ! printf '%s' "$sha" | grep -Eq '^[a-f0-9]{40}$'; then
+            echo "::error::could not resolve the commit of ${{ inputs.tag }} ($sha)"
+            exit 1
+          fi
+          echo "source_commit=$sha" >> "$GITHUB_OUTPUT"
+          echo "upstream source commit: $sha"
 
   build:
     needs: prepare
@@ -136,6 +160,7 @@ jobs:
         env:
           HERMES_DESKTOP_VARIANT: light
           HERMES_PAYLOAD_TAG: ${{ inputs.tag }}
+          HERMES_SOURCE_COMMIT: ${{ needs.prepare.outputs.source_commit }}
           HERMES_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
           HERMES_MSIX_QUAD: ${{ needs.prepare.outputs.quad }}
           # Feed origin baked into the app: the stable GitHub raw path of the
@@ -167,6 +192,35 @@ jobs:
             src/apps/desktop/release/*.yml
             src/apps/desktop/release/*.blockmap
           if-no-files-found: error
+          retention-days: 7
+
+  components:
+    needs: prepare
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: builder
+
+      # Runs on Windows because the gate has to execute `cua-driver.exe manifest`
+      # and check Authenticode signatures: the contract the setup enforces is the
+      # one Hermes itself enforces at runtime.
+      - name: Resolve, verify and gate the optional components
+        working-directory: builder
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/resolve-components.py --tag "${{ inputs.tag }}" --out build/components
+          if ($LASTEXITCODE -ne 0) { throw "component resolution failed" }
+          Get-Content build/components/components.lock.json -Raw
+
+      - name: Upload component payload
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-components
+          path: builder/build/components
           retention-days: 7
 
   bundle-windows:
@@ -225,7 +279,7 @@ jobs:
           retention-days: 7
 
   publish:
-    needs: [prepare, build, bundle-windows]
+    needs: [prepare, build, bundle-windows, components]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -233,6 +287,11 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-components
+          path: components
 
       - name: Inspect collected artifacts
         run: |
@@ -256,7 +315,16 @@ jobs:
           cp "$bundle" installer-payload/HermesLight-win.msixbundle
           cp installer/HermesLight-testcert.cer installer-payload/
           cp installer/install.ps1 installer-payload/
+          cp installer/install-components.ps1 installer-payload/
           cp installer/HermesLight-Setup.nsi installer-payload/
+          # Optional components, resolved and verified by the `components` job.
+          for required in components.nsi components.lock.json contract.json; do
+            test -f "components/$required" || { echo "::error::components/$required missing"; exit 1; }
+          done
+          cp components/components.nsi components/components.lock.json components/contract.json installer-payload/
+          cp -r components/git components/cua installer-payload/
+          echo "--- component payload ---"
+          python3 -c "import json;l=json.load(open('components/components.lock.json'));print('source=%s git=%s cua=%s contract>=%s gate=%s' % (l['source'],l['git']['version'],l['cua']['version'],l['contract']['minVersion'],l['gate']))"
           ( cd installer-payload && makensis -V2 -DVERSION="$VERSION" HermesLight-Setup.nsi )
           test -f "installer-payload/HermesLight-Setup-$VERSION.exe"
           cp "installer-payload/HermesLight-Setup-$VERSION.exe" setup-out.exe
@@ -274,6 +342,7 @@ jobs:
           mkdir -p dist-assets extra
           printf '%s\n' "$FEED_BASE" > dist-assets/feed-base.txt
           cp setup-out.exe "extra/HermesLight-Setup-$VERSION.exe"
+          cp components/components.lock.json extra/components.lock.json
           python3 scripts/assemble-release.py \
             --tag "$TAG" --version "$VERSION" --quad "$QUAD" --repo "$REPO" \
             --artifacts artifacts --extra extra --out dist-assets
@@ -328,6 +397,8 @@ jobs:
             ## Highlights
 
             - The in-app update check works on Windows without Python: the client reads the feed's `version.json` and compares it with the MSIX version baked into the build.
+            - The version screen's commit names the upstream commit of `${{ inputs.tag }}` and links to the official repository, instead of a builder commit the upstream repo never had.
+            - The Setup can install two optional prerequisites: Git for Windows and the cua-driver. Each offers the payload pinned into this build (offline) or the latest release, verified by published hashes and signatures before use.
             - Windows updates apply again: the staging guard now accepts the package on this repository's release assets, so a descriptor served from the raw feed no longer fails with `MainBundle URI origin mismatch`.
             - Re-running the Setup upgrades in place instead of removing the package first.
             - MSIX package version for this build: `${{ needs.prepare.outputs.quad }}`.
@@ -353,6 +424,7 @@ jobs:
             dist-assets/*.zip
             dist-assets/*.AppImage
             dist-assets/*.yml
+            dist-assets/components.lock.json
             dist-assets/SHA256SUMS.txt
           fail_on_unmatched_files: false
           draft: false

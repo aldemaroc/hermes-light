@@ -92,10 +92,10 @@ index d261f9fc..182214bb 100644
  
  declare const __HERMES_INSTALL_STAMP__: InstallStamp
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 602ef959..c4e41b5e 100644
+index 97944415..c48f24eb 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -3409,15 +3409,17 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
+@@ -3412,15 +3412,17 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
      }
  
      if (appInstallerMod) {
@@ -117,7 +117,7 @@ index 602ef959..c4e41b5e 100644
            resourcesPath: process.resourcesPath,
            appVersion: INSTALL_STAMP?.channelBuild?.windowsVersion ?? app.getVersion(),
            log: rememberLog, teardownBundledBackend: handoff.teardown, restoreBundledBackend: handoff.restore,
-@@ -3556,7 +3558,10 @@ async function resolveCheckoutUpdateStrategy(): Promise<CheckoutStrategy> {
+@@ -3559,7 +3561,10 @@ async function resolveCheckoutUpdateStrategy(): Promise<CheckoutStrategy> {
   * source.
   */
  function resolveDesktopFeedBaseUrl(): string {
@@ -569,10 +569,28 @@ index 00000000..71b34f93
 +if __name__ == "__main__":
 +    sys.exit(main())
 diff --git a/apps/desktop/scripts/write-build-stamp.mjs b/apps/desktop/scripts/write-build-stamp.mjs
-index 93e7ba46..def7680a 100644
+index 93e7ba46..4ff66432 100644
 --- a/apps/desktop/scripts/write-build-stamp.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.mjs
-@@ -260,7 +260,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+@@ -35,7 +35,16 @@ function tryExec(argv, opts) {
+ }
+ 
+ export function fromCI(env = process.env) {
+-  const sha = env.GITHUB_SHA
++  // hermes-light: a fork packages the app from a checkout of an upstream tag,
++  // so $GITHUB_SHA is the fork's own workflow commit and not the source the
++  // build was made of. The stamp's commit is what the version screen links to
++  // and what pins the first-launch agent install, so an explicit
++  // HERMES_SOURCE_COMMIT wins over it.
++  const source = (env.HERMES_SOURCE_COMMIT || "").trim()
++  if (source && !/^[a-f0-9]{40}$/.test(source)) {
++    throw new Error(`HERMES_SOURCE_COMMIT must be a full 40-character lowercase SHA (got "${source}")`)
++  }
++  const sha = source || env.GITHUB_SHA
+   if (!sha) return null
+   const branch = env.GITHUB_REF_NAME || env.GITHUB_HEAD_REF || null
+   return {
+@@ -260,7 +269,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
      store: 'microsoft-store',
      // Linux bundles ship only an AppImage; the app falls back to external when it runs as anything else.
      bundled: { win32: 'app-installer', darwin: 'electron-updater', linux: 'electron-updater' }[platform] || 'external',
@@ -582,7 +600,7 @@ index 93e7ba46..def7680a 100644
    }[variant]
    if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
    if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
-@@ -268,6 +269,20 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+@@ -268,6 +278,20 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
    if (bundled && !payload?.runtime?.commands?.hermes) {
      throw new Error('PM payload has no completed launch contract; stage the bundle before packaging')
    }
@@ -603,7 +621,7 @@ index 93e7ba46..def7680a 100644
    return {
      ...base,
      payload: variant === "store" ? "bundled" : variant || "bootstrap",
-@@ -275,6 +290,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+@@ -275,6 +299,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
  
      updateMechanism: commitBuild ? 'external' : updateMechanism,
      tag: channelBuild?.receiverCandidate ? channelBuild.releaseTag : env.HERMES_PAYLOAD_TAG || null,
@@ -611,6 +629,29 @@ index 93e7ba46..def7680a 100644
      ...(bundleEnv ? { bundleEnv } : {}),
      ...(bundled ? { runtime: payload.runtime } : {})
    }
+diff --git a/apps/desktop/scripts/write-build-stamp.test.mjs b/apps/desktop/scripts/write-build-stamp.test.mjs
+index 84fd7fa9..f95f0fbe 100644
+--- a/apps/desktop/scripts/write-build-stamp.test.mjs
++++ b/apps/desktop/scripts/write-build-stamp.test.mjs
+@@ -19,6 +19,18 @@ test('fromCI reads GITHUB_SHA / GITHUB_REF_NAME', () => {
+   assert.equal(fromCI({}), null)
+ })
+ 
++test('fromCI prefers HERMES_SOURCE_COMMIT over GITHUB_SHA', () => {
++  assert.deepEqual(
++    fromCI({
++      GITHUB_SHA: 'b'.repeat(40),
++      HERMES_SOURCE_COMMIT: 'c'.repeat(40),
++      GITHUB_REF_NAME: 'main'
++    }),
++    { commit: 'c'.repeat(40), branch: 'main', dirty: false, source: 'ci' }
++  )
++  assert.throws(() => fromCI({ GITHUB_SHA: 'b'.repeat(40), HERMES_SOURCE_COMMIT: 'abc123' }), /HERMES_SOURCE_COMMIT/)
++})
++
+ test('fromLocalGit reads HEAD + branch + dirty status', () => {
+   const calls = []
+   const execFn = (argv) => {
 diff --git a/scripts/bundles/release_artifacts.py b/scripts/bundles/release_artifacts.py
 index d1cea9cb..49a98a44 100644
 --- a/scripts/bundles/release_artifacts.py
