@@ -124,10 +124,9 @@ function Install-Git {
 # ------------------------------------------------------------------ cua-driver
 
 function Resolve-CuaBinary {
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\Cua\cua-driver\bin\cua-driver.exe'),
-        (Join-Path $env:USERPROFILE '.cua-driver\packages\current\cua-driver.exe')
-    )
+    $candidates = @()
+    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Cua\cua-driver\bin\cua-driver.exe') }
+    if ($env:USERPROFILE) { $candidates += (Join-Path $env:USERPROFILE '.cua-driver\packages\current\cua-driver.exe') }
     foreach ($candidate in $candidates) {
         if (Test-Path -LiteralPath $candidate) { return $candidate }
     }
@@ -255,20 +254,29 @@ function Install-Cua {
     ) -join ' '
 
     Say 'dispatching the per-user cua-driver install into the interactive session'
+    $dispatched = $false
     try {
         Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') `
             -ArgumentList "`"$(Get-PowerShellExe)`" $childArgs"
+        $dispatched = $true
     } catch {
         Warn "could not dispatch the de-elevated install: $($_.Exception.Message)"
     }
 
-    $deadline = (Get-Date).AddSeconds(600)
-    while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $result)) {
-        Start-Sleep -Seconds 3
+    $installed = $Mode
+    if ($dispatched) {
+        # explorer.exe drops the child to the shell's integrity level and does
+        # not hand back a handle, so progress is a result file the child writes.
+        $deadline = (Get-Date).AddSeconds(300)
+        $waited = 0
+        while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $result)) {
+            Start-Sleep -Seconds 3
+            $waited += 3
+            if ($waited % 30 -eq 0) { Say "waiting for the per-user install (${waited}s)" }
+        }
     }
 
-    $installed = $Mode
-    if (-not (Test-Path -LiteralPath $result)) {
+    if (-not $dispatched -or -not (Test-Path -LiteralPath $result)) {
         Warn 'the de-elevated install did not report back; installing under this account instead'
         $exit = Invoke-CuaChild -ChildMode $Mode
         $installed = $Mode
