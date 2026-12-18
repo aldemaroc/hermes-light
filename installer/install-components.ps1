@@ -8,9 +8,12 @@
 # cua-driver is per-user by design: it lives in %LOCALAPPDATA%\Programs\Cua and
 # upgrades through junctions under %USERPROFILE%\.cua-driver. Installing it from
 # the elevated token would put it under whichever account answered the UAC
-# prompt, so the work is dispatched into the interactive session through
-# explorer.exe and reports back with a result file. If that dispatch never
-# answers, the script falls back to installing here and says so in the log.
+# prompt, so the work is dispatched into the interactive session: explorer.exe
+# launches a .vbs wrapper (it only accepts a bare path, never an executable plus
+# arguments), the wrapper starts the child hidden, and the child reports back
+# through files the parent polls. If that dispatch never starts, the script
+# falls back to installing under the signed-in user's profile from here and says
+# so in the log.
 #
 # Every failure is a logged warning, never an abort: the app is already
 # installed by the time this runs, and a missing component is surfaced inside
@@ -123,12 +126,88 @@ function Install-Git {
 
 # ------------------------------------------------------------------ cua-driver
 
+function Get-MessagingDir {
+    # Somewhere both sides of the elevation boundary can write. The elevated
+    # process' %TEMP% is not it when UAC was answered by another administrator
+    # account, and that mismatch is what made a healthy install look hung.
+    if ($env:PUBLIC -and (Test-Path -LiteralPath $env:PUBLIC)) { return $env:PUBLIC }
+    if ($env:ProgramData -and (Test-Path -LiteralPath $env:ProgramData)) { return $env:ProgramData }
+    return $env:TEMP
+}
+
+function Get-InteractiveSession {
+    # Which account owns the shell, and where its profile lives. Falls back to
+    # this process' own identity when the owner cannot be read.
+    $fallback = @{
+        User = [string]$env:USERNAME
+        ProfilePath = [string]$env:USERPROFILE
+        LocalAppData = [string]$env:LOCALAPPDATA
+    }
+    try {
+        $explorer = @(Get-CimInstance -ClassName Win32_Process -Filter "Name='explorer.exe'" -ErrorAction Stop) |
+            Select-Object -First 1
+        if (-not $explorer) { return $fallback }
+        $owner = Invoke-CimMethod -InputObject $explorer -MethodName GetOwner -ErrorAction Stop
+        if ($owner.ReturnValue -ne 0 -or -not $owner.User) { return $fallback }
+        $sid = Invoke-CimMethod -InputObject $explorer -MethodName GetOwnerSid -ErrorAction Stop
+        if ($sid.ReturnValue -ne 0 -or -not $sid.Sid) { return $fallback }
+        $key = "HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\$($sid.Sid)"
+        if (-not (Test-Path -LiteralPath $key)) { return $fallback }
+        $path = [string](Get-ItemProperty -LiteralPath $key -ErrorAction Stop).ProfileImagePath
+        if (-not $path -or -not (Test-Path -LiteralPath $path)) { return $fallback }
+        $label = if ($owner.Domain) { '{0}\{1}' -f $owner.Domain, $owner.User } else { [string]$owner.User }
+        return @{
+            User = $label
+            ProfilePath = $path
+            LocalAppData = (Join-Path $path 'AppData\Local')
+        }
+    } catch {
+        Say "could not read the signed-in user ($($_.Exception.Message)); assuming $($fallback.User)"
+        return $fallback
+    }
+}
+
+function New-DispatchWrapper {
+    # explorer.exe launches a bare path and nothing else: given an executable
+    # plus arguments it opens a folder window and exits, which is exactly the
+    # "nothing happens" the Setup used to show. So the child command line lives
+    # in this wrapper. It is a .vbs, not a .cmd, because WSH can start the child
+    # with no console window at all: a console would sit on screen for the whole
+    # install and a user could close it mid-way.
+    param([string]$Path, [string]$ArgumentLine, [hashtable]$Target)
+
+    $lines = @(
+        "' Hermes Light: hands the cua-driver install to the signed-in user.",
+        'Set sh = CreateObject("WScript.Shell")'
+    )
+    if ($Target -and $Target.ProfilePath -and ($Target.ProfilePath -ne $env:USERPROFILE)) {
+        # UAC was answered by another administrator: aim the install at the
+        # signed-in user's profile, not at the account holding this token.
+        $lines += 'Set env = sh.Environment("Process")'
+        $lines += ('env("USERPROFILE") = "{0}"' -f $Target.ProfilePath)
+        if ($Target.LocalAppData) { $lines += ('env("LOCALAPPDATA") = "{0}"' -f $Target.LocalAppData) }
+        $lines += ('env("APPDATA") = "{0}"' -f (Join-Path $Target.ProfilePath 'AppData\Roaming'))
+    }
+    $command = '"{0}" {1}' -f (Get-PowerShellExe), $ArgumentLine
+    $lines += ('command = "{0}"' -f $command.Replace('"', '""'))
+    # 0 = hidden window, False = do not wait: the parent polls the result files.
+    $lines += 'sh.Run command, 0, False'
+    Set-Content -LiteralPath $Path -Value $lines -Encoding Default
+}
+
 function Resolve-CuaBinary {
+    param([string]$ProfilePath)
+    $locals = @()
+    if ($ProfilePath) { $locals += (Join-Path $ProfilePath 'AppData\Local') }
+    if ($env:LOCALAPPDATA) { $locals += $env:LOCALAPPDATA }
+    $profiles = @()
+    if ($ProfilePath) { $profiles += $ProfilePath }
+    if ($env:USERPROFILE) { $profiles += $env:USERPROFILE }
     $candidates = @()
-    if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\Cua\cua-driver\bin\cua-driver.exe') }
-    if ($env:USERPROFILE) { $candidates += (Join-Path $env:USERPROFILE '.cua-driver\packages\current\cua-driver.exe') }
+    foreach ($local in $locals) { $candidates += (Join-Path $local 'Programs\Cua\cua-driver\bin\cua-driver.exe') }
+    foreach ($profile in $profiles) { $candidates += (Join-Path $profile '.cua-driver\packages\current\cua-driver.exe') }
     foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate) { return $candidate }
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
     }
     $cmd = Get-Command cua-driver.exe -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
@@ -191,10 +270,21 @@ function Test-CuaContract([string]$Binary) {
 
 function Invoke-CuaChild([string]$ChildMode) {
     # De-elevated worker. Installs the driver for the logged-on user and writes
-    # a JSON result the elevated parent can read.
-    $script = $null
+    # the files the elevated parent polls: a start marker the moment this runs
+    # (proof the dispatch reached the interactive session) and the result when
+    # it ends.
+    if ($ResultPath) {
+        try {
+            $stamp = '{0} pid={1} user={2} profile={3}' -f (Get-Date -Format 'HH:mm:ss'), $PID, $env:USERNAME, $env:USERPROFILE
+            Set-Content -LiteralPath "$ResultPath.started" -Value $stamp -Encoding utf8
+        } catch {
+            Say "could not write the start marker: $($_.Exception.Message)"
+        }
+    }
+
+    $installer = $null
     if ($ChildMode -eq 'embedded') {
-        $script = Join-Path $PayloadDir 'cua-install.ps1'
+        $installer = Join-Path $PayloadDir 'cua-install.ps1'
         foreach ($required in @($AssetName, 'SHA256SUMS', "$AssetName.sigstore.json", 'cua-install.ps1', '_install-common.psm1')) {
             if (-not (Test-Path -LiteralPath (Join-Path $PayloadDir $required))) {
                 Warn "cua-driver payload missing: $required"
@@ -205,15 +295,16 @@ function Invoke-CuaChild([string]$ChildMode) {
             Warn "cua-driver payload hash mismatch for $AssetName"
             return 1
         }
-        # The vendored install.ps1 is patched at build time to copy its assets
-        # from here instead of downloading them.
+        # Belt and braces: the vendored install.ps1 also defaults its asset
+        # directory to $PSScriptRoot, which is this payload directory, so the
+        # install survives a hop that drops this process' environment.
         $env:CUA_DRIVER_LOCAL_ASSETS = $PayloadDir
         Say "installing cua-driver $Version from the embedded payload"
     } else {
-        $script = Join-Path $env:TEMP 'cua-install-latest.ps1'
+        $installer = Join-Path $env:TEMP 'cua-install-latest.ps1'
         Say 'downloading the current cua-driver installer'
         try {
-            Invoke-WebRequest -Uri 'https://cua.ai/driver/install.ps1' -OutFile $script -UseBasicParsing
+            Invoke-WebRequest -Uri 'https://cua.ai/driver/install.ps1' -OutFile $installer -UseBasicParsing
         } catch {
             Warn "could not download the cua-driver installer: $($_.Exception.Message)"
             return 1
@@ -223,12 +314,16 @@ function Invoke-CuaChild([string]$ChildMode) {
 
     $release = if ($ChildMode -eq 'embedded') { $Version } else { 'latest' }
     $argumentLine = "-Release `"$release`" -NoConnect -NoTest -NoAutoStart"
-    $exit = Invoke-PowerShellFile -Script $script -ArgumentLine $argumentLine -LogFile $LogPath
+    $exit = Invoke-PowerShellFile -Script $installer -ArgumentLine $argumentLine -LogFile $LogPath
     Say "cua-driver installer exit code $exit"
 
     $binary = Resolve-CuaBinary
     $result = @{ exitCode = $exit; binary = $binary; mode = $ChildMode } | ConvertTo-Json -Compress
-    try { Set-Content -LiteralPath $ResultPath -Value $result -Encoding utf8 } catch { }
+    if ($ResultPath) {
+        try { Set-Content -LiteralPath $ResultPath -Value $result -Encoding utf8 } catch {
+            Say "could not write the result file: $($_.Exception.Message)"
+        }
+    }
     Say "cua-driver result: $result"
     return $exit
 }
@@ -238,10 +333,16 @@ function Install-Cua {
         return (Invoke-CuaChild -ChildMode $Mode)
     }
 
-    $result = if ($ResultPath) { $ResultPath } else { Join-Path $env:TEMP 'HermesLight-cua-result.json' }
-    Remove-Item -LiteralPath $result -ErrorAction SilentlyContinue
+    $result = if ($ResultPath) { $ResultPath } else { Join-Path (Get-MessagingDir) 'HermesLight-cua-result.json' }
+    $started = "$result.started"
+    foreach ($stale in @($started, $result)) {
+        Remove-Item -LiteralPath $stale -ErrorAction SilentlyContinue
+    }
 
+    # The child is this same script, so the wrapper has to spell out -File:
+    # powershell.exe does not bind a script's own parameters as host switches.
     $childArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
         '-Component', 'cua', '-Child',
         '-PayloadDir', "`"$PayloadDir`"",
         '-LogPath', "`"$LogPath`"",
@@ -253,40 +354,77 @@ function Install-Cua {
         '-ContractPath', "`"$ContractPath`""
     ) -join ' '
 
+    $session = Get-InteractiveSession
+    Say ("signed-in user: {0} ({1})" -f $session.User, $session.ProfilePath)
     Say 'dispatching the per-user cua-driver install into the interactive session'
+
+    $wrapper = Join-Path $env:TEMP 'HermesLight-cua-dispatch.vbs'
     $dispatched = $false
     try {
-        Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') `
-            -ArgumentList "`"$(Get-PowerShellExe)`" $childArgs"
+        New-DispatchWrapper -Path $wrapper -ArgumentLine $childArgs -Target $session
+        Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList "`"$wrapper`""
         $dispatched = $true
     } catch {
         Warn "could not dispatch the de-elevated install: $($_.Exception.Message)"
     }
 
-    $installed = $Mode
+    $exit = $null
     if ($dispatched) {
-        # explorer.exe drops the child to the shell's integrity level and does
-        # not hand back a handle, so progress is a result file the child writes.
-        $deadline = (Get-Date).AddSeconds(300)
-        $waited = 0
-        while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $result)) {
-            Start-Sleep -Seconds 3
-            $waited += 3
-            if ($waited % 30 -eq 0) { Say "waiting for the per-user install (${waited}s)" }
+        # Two deadlines instead of one blind wait: a dispatch that never reaches
+        # the shell is caught in 20 seconds, and the install itself gets its own,
+        # longer one.
+        $deadline = (Get-Date).AddSeconds(20)
+        while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $started)) {
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not (Test-Path -LiteralPath $started)) {
+            Warn 'the interactive session never started the cua-driver install'
+        } else {
+            $stamp = (Get-Content -LiteralPath $started -Raw).Trim()
+            Say "the interactive session picked the install up: $stamp"
+            $deadline = (Get-Date).AddSeconds(300)
+            $waited = 0
+            while ((Get-Date) -lt $deadline -and -not (Test-Path -LiteralPath $result)) {
+                Start-Sleep -Seconds 2
+                $waited += 2
+                if ($waited % 20 -eq 0) { Say "waiting for the per-user install to finish (${waited}s)" }
+            }
+            if (Test-Path -LiteralPath $result) {
+                $payload = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
+                $exit = [int]$payload.exitCode
+                Say "de-elevated install finished with exit code $exit"
+            } else {
+                Warn 'the interactive session never reported the install result'
+            }
         }
     }
 
-    if (-not $dispatched -or -not (Test-Path -LiteralPath $result)) {
-        Warn 'the de-elevated install did not report back; installing under this account instead'
-        $exit = Invoke-CuaChild -ChildMode $Mode
-        $installed = $Mode
-    } else {
-        $payload = Get-Content -LiteralPath $result -Raw | ConvertFrom-Json
-        $exit = [int]$payload.exitCode
-        Say "de-elevated install finished with exit code $exit"
+    if ($null -eq $exit) {
+        Warn 'installing under the signed-in user profile from this process instead'
+        $switched = $false
+        $saved = @{}
+        if ($session.ProfilePath -and ($session.ProfilePath -ne $env:USERPROFILE) -and (Test-Path -LiteralPath $session.ProfilePath)) {
+            foreach ($name in @('USERPROFILE', 'LOCALAPPDATA', 'APPDATA')) {
+                $saved[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+            }
+            $env:USERPROFILE = $session.ProfilePath
+            $env:LOCALAPPDATA = $session.LocalAppData
+            $env:APPDATA = (Join-Path $session.ProfilePath 'AppData\Roaming')
+            $switched = $true
+            Say "pointing the install at $($session.ProfilePath)"
+        }
+        try {
+            $exit = Invoke-CuaChild -ChildMode $Mode
+        } finally {
+            if ($switched) {
+                foreach ($name in $saved.Keys) {
+                    [Environment]::SetEnvironmentVariable($name, $saved[$name], 'Process')
+                }
+            }
+        }
     }
 
-    $binary = Resolve-CuaBinary
+    $binary = Resolve-CuaBinary -ProfilePath $session.ProfilePath
     if ($exit -eq 0 -and (Test-CuaContract -Binary $binary)) {
         Say 'cua-driver installed and verified'
         return 0
@@ -295,7 +433,7 @@ function Install-Cua {
     if ($Mode -eq 'latest') {
         Warn 'the latest cua-driver did not verify; falling back to the version bundled in this Setup'
         $exit = Invoke-CuaChild -ChildMode 'embedded'
-        $binary = Resolve-CuaBinary
+        $binary = Resolve-CuaBinary -ProfilePath $session.ProfilePath
         if ($exit -eq 0 -and (Test-CuaContract -Binary $binary)) {
             Say 'cua-driver installed from the bundled payload and verified'
             return 0
