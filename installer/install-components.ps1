@@ -339,7 +339,10 @@ function Install-Cua {
         Remove-Item -LiteralPath $stale -ErrorAction SilentlyContinue
     }
 
+    # The child is this same script, so the wrapper has to spell out -File:
+    # powershell.exe does not bind a script's own parameters as host switches.
     $childArgs = @(
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', "`"$PSCommandPath`"",
         '-Component', 'cua', '-Child',
         '-PayloadDir', "`"$PayloadDir`"",
         '-LogPath', "`"$LogPath`"",
