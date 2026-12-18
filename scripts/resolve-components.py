@@ -66,7 +66,20 @@ SEMVER_RE = re.compile(r"^([0-9]+)\.([0-9]+)\.([0-9]+)$")
 # possible without reimplementing the installer's junction layout. If upstream
 # renames or restructures them the replacement count drops and the build fails,
 # which is the canary that says "re-read install.ps1 before shipping".
+#
+# The first entry is the one that makes the payload location travel with the
+# script instead of with the caller's environment: the Setup hands this work to
+# the interactive session through the shell, and that hop does not carry the
+# elevated process' variables.
 PATCH_TARGETS = (
+    ("Set-StrictMode -Version Latest",
+     "# Offline (embedded) builds are copied next to the release payload: the\n"
+     "# zip, SHA256SUMS and the Sigstore bundle. Default the asset directory to\n"
+     "# $PSScriptRoot so the install does not depend on the caller's environment.\n"
+     "if (-not $env:CUA_DRIVER_LOCAL_ASSETS -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'SHA256SUMS'))) {\n"
+     "    $env:CUA_DRIVER_LOCAL_ASSETS = $PSScriptRoot\n"
+     "}\n"
+     "Set-StrictMode -Version Latest"),
     ("Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing",
      "Copy-Item -LiteralPath (Join-Path $env:CUA_DRIVER_LOCAL_ASSETS $zipName) -Destination $zipPath -ErrorAction Stop"),
     ("Invoke-WebRequest -Uri $url -OutFile $destPath -UseBasicParsing",
