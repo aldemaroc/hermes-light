@@ -15,7 +15,9 @@
 ; default) or the latest release fetched during setup.
 ;
 ; Silent install (/S) takes the pinned payload for both and honours /NOGIT and
-; /NOCUA to skip one. The version defines come from components.nsi, generated
+; /NOCUA to skip one. /FORCEGIT and /FORCECUA reinstall a component even when the
+; same version is already on the machine, which is how an administrator pins a
+; version up or down. The version defines come from components.nsi, generated
 ; by scripts/resolve-components.py at build time.
 
 Unicode True
@@ -42,9 +44,11 @@ Page custom ComponentsPage ComponentsPageLeave
 !insertmacro MUI_PAGE_INSTFILES
 
 Var GitCheckbox
+Var CuaCheckbox
+Var GitForce
+Var CuaForce
 Var GitPinRadio
 Var GitLatestRadio
-Var CuaCheckbox
 Var CuaPinRadio
 Var CuaLatestRadio
 Var GitEnabled
@@ -60,6 +64,10 @@ Function .onInit
   StrCpy $GitMode "embedded"
   StrCpy $CuaEnabled "1"
   StrCpy $CuaMode "embedded"
+  ; Force is never the default: it exists so an administrator can pin a
+  ; component up or down on purpose, past the same-version guard.
+  StrCpy $GitForce "0"
+  StrCpy $CuaForce "0"
 
   ClearErrors
   ${GetOptions} $CMDLINE "/NOGIT" $0
@@ -70,6 +78,16 @@ Function .onInit
   ${GetOptions} $CMDLINE "/NOCUA" $0
   ${IfNot} ${Errors}
     StrCpy $CuaEnabled "0"
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $CMDLINE "/FORCEGIT" $0
+  ${IfNot} ${Errors}
+    StrCpy $GitForce "1"
+  ${EndIf}
+  ClearErrors
+  ${GetOptions} $CMDLINE "/FORCECUA" $0
+  ${IfNot} ${Errors}
+    StrCpy $CuaForce "1"
   ${EndIf}
 FunctionEnd
 
@@ -96,9 +114,11 @@ Function GitToggle
   ${If} $0 == ${BST_CHECKED}
     EnableWindow $GitPinRadio 1
     EnableWindow $GitLatestRadio 1
+    EnableWindow $GitForce 1
   ${Else}
     EnableWindow $GitPinRadio 0
     EnableWindow $GitLatestRadio 0
+    EnableWindow $GitForce 0
   ${EndIf}
 FunctionEnd
 
@@ -107,9 +127,11 @@ Function CuaToggle
   ${If} $0 == ${BST_CHECKED}
     EnableWindow $CuaPinRadio 1
     EnableWindow $CuaLatestRadio 1
+    EnableWindow $CuaForce 1
   ${Else}
     EnableWindow $CuaPinRadio 0
     EnableWindow $CuaLatestRadio 0
+    EnableWindow $CuaForce 0
   ${EndIf}
 FunctionEnd
 
@@ -130,35 +152,46 @@ Function ComponentsPage
   ${NSD_CreateLabel} 0 0 100% 24u "Hermes Light works without these. Git is required to run commands on this computer; the cua-driver enables desktop control. Both install silently."
   Pop $0
 
-  ${NSD_CreateCheckbox} 0 30u 70% 12u "Git for Windows ${GIT_VERSION}"
+  ${NSD_CreateCheckbox} 0 28u 52% 12u "Git for Windows ${GIT_VERSION}"
   Pop $GitCheckbox
   ${NSD_Check} $GitCheckbox
   ${NSD_OnClick} $GitCheckbox GitToggle
 
-  ${NSD_CreateRadioButton} 12u 46u 100% 11u "Bundled ${GIT_VERSION} (offline, verified at build time)"
+  ; Force is opt-in, off by default, and sits on the component's own row so it
+  ; cannot push the page past its body.
+  ${NSD_CreateCheckbox} 54% 28u 46% 12u "Force install"
+  Pop $GitForce
+
+  ${NSD_CreateRadioButton} 12u 42u 100% 11u "Bundled ${GIT_VERSION} (offline, verified at build time)"
   Pop $GitPinRadio
   ${NSD_Check} $GitPinRadio
   ${NSD_OnClick} $GitPinRadio GitRadioClick
 
-  ${NSD_CreateRadioButton} 12u 60u 100% 11u "Latest release (downloads during setup)"
+  ${NSD_CreateRadioButton} 12u 54u 100% 11u "Latest release (downloads during setup)"
   Pop $GitLatestRadio
   ${NSD_OnClick} $GitLatestRadio GitRadioClick
 
-  ${NSD_CreateCheckbox} 0 84u 70% 12u "cua-driver ${CUA_VERSION}"
+  ${NSD_CreateCheckbox} 0 74u 52% 12u "cua-driver ${CUA_VERSION}"
   Pop $CuaCheckbox
   ${NSD_Check} $CuaCheckbox
   ${NSD_OnClick} $CuaCheckbox CuaToggle
 
-  ${NSD_CreateRadioButton} 12u 100u 100% 11u "Bundled ${CUA_VERSION} (offline, verified at build time)"
+  ${NSD_CreateCheckbox} 54% 74u 46% 12u "Force install"
+  Pop $CuaForce
+
+  ${NSD_CreateRadioButton} 12u 88u 100% 11u "Bundled ${CUA_VERSION} (offline, verified at build time)"
   Pop $CuaPinRadio
   ${NSD_Check} $CuaPinRadio
   ${NSD_OnClick} $CuaPinRadio CuaRadioClick
 
-  ${NSD_CreateRadioButton} 12u 114u 100% 11u "Latest release (downloads during setup)"
+  ${NSD_CreateRadioButton} 12u 100u 100% 11u "Latest release (downloads during setup)"
   Pop $CuaLatestRadio
   ${NSD_OnClick} $CuaLatestRadio CuaRadioClick
 
-  ${NSD_CreateLabel} 0 136u 100% 22u "cua-driver installs for the signed-in user, not for the administrator account."
+  ; The page body is ~140u tall, so the whole stack has to end before that or
+  ; the last line is drawn over the bottom rule. This note is kept to one line
+  ; on purpose: a wrapping label needs a second line's height it does not have.
+  ${NSD_CreateLabel} 0 118u 100% 16u "Installs for the signed-in user, not for an administrator account."
   Pop $0
 
   nsDialogs::Show
@@ -176,6 +209,20 @@ Function ComponentsPageLeave
     StrCpy $CuaEnabled "1"
   ${Else}
     StrCpy $CuaEnabled "0"
+  ${EndIf}
+  ; The handles are done once the page is left, so these slots now hold the
+  ; answer the sections read.
+  ${NSD_GetState} $GitForce $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $GitForce "1"
+  ${Else}
+    StrCpy $GitForce "0"
+  ${EndIf}
+  ${NSD_GetState} $CuaForce $0
+  ${If} $0 == ${BST_CHECKED}
+    StrCpy $CuaForce "1"
+  ${Else}
+    StrCpy $CuaForce "0"
   ${EndIf}
 FunctionEnd
 
@@ -223,7 +270,7 @@ Section "Git for Windows" SEC_GIT
     DetailPrint "Git for Windows not selected; skipping."
   ${Else}
     DetailPrint "Installing Git for Windows ($GitMode)..."
-    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-components.ps1" -Component git -PayloadDir "$PLUGINSDIR\components" -LogPath "$ComponentLog" -Version "${GIT_VERSION}" -Sha256 "${GIT_SHA256}" -AssetName "${GIT_ASSET}" -ContractPath "$PLUGINSDIR\contract.json" -Mode $GitMode'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-components.ps1" -Component git -PayloadDir "$PLUGINSDIR\components" -LogPath "$ComponentLog" -Version "${GIT_VERSION}" -Sha256 "${GIT_SHA256}" -AssetName "${GIT_ASSET}" -ContractPath "$PLUGINSDIR\contract.json" -Mode $GitMode -Force $GitForce'
     Pop $0
     DetailPrint "Git component exit code: $0"
     ${If} $0 != "0"
@@ -237,7 +284,7 @@ Section "cua-driver" SEC_CUA
     DetailPrint "cua-driver not selected; skipping."
   ${Else}
     DetailPrint "Installing cua-driver ($CuaMode)..."
-    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-components.ps1" -Component cua -PayloadDir "$PLUGINSDIR\components" -LogPath "$ComponentLog" -Version "${CUA_VERSION}" -Sha256 "${CUA_SHA256}" -AssetName "${CUA_ASSET}" -ContractPath "$PLUGINSDIR\contract.json" -Mode $CuaMode'
+    nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\install-components.ps1" -Component cua -PayloadDir "$PLUGINSDIR\components" -LogPath "$ComponentLog" -Version "${CUA_VERSION}" -Sha256 "${CUA_SHA256}" -AssetName "${CUA_ASSET}" -ContractPath "$PLUGINSDIR\contract.json" -Mode $CuaMode -Force $CuaForce'
     Pop $0
     DetailPrint "cua-driver component exit code: $0"
     ${If} $0 != "0"
