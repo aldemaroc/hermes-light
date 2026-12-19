@@ -139,38 +139,135 @@ function Get-InstalledGit {
     }
 }
 
+function Get-GitArchitecture {
+    # The asset name encodes the architecture, so the machine picks the asset.
+    if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { return 'arm64' }
+    return 'x64'
+}
+
+function Get-LatestGitRelease {
+    # Git for Windows publishes the installers as release assets with no
+    # checksum sidecar: the hashes are a `Filename | SHA-256` table in the
+    # release body. Read them from there, and treat a missing row as "no hash
+    # published" rather than a failure, because Authenticode is the backstop.
+    $headers = @{ 'User-Agent' = 'HermesLight-Setup'; 'Accept' = 'application/vnd.github+json' }
+    $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/git-for-windows/git/releases/latest' -Headers $headers -UseBasicParsing -TimeoutSec 60
+    $arch = Get-GitArchitecture
+    $pattern = if ($arch -eq 'arm64') { '^Git-[\d.]+-arm64\.exe$' } else { '^Git-[\d.]+-64-bit\.exe$' }
+    $asset = @($release.assets) | Where-Object { $_.name -match $pattern } | Select-Object -First 1
+    if (-not $asset) {
+        Warn "the current Git for Windows release ships no $arch installer"
+        return $null
+    }
+    $sha = $null
+    $row = [regex]::Match([string]$release.body, '(?m)^\s*' + [regex]::Escape([string]$asset.name) + '\s*\|\s*([0-9a-fA-F]{64})')
+    if ($row.Success) { $sha = $row.Groups[1].Value.ToLowerInvariant() }
+    return [pscustomobject]@{
+        Tag = [string]$release.tag_name
+        Version = (ConvertTo-VersionParts ([string]$release.tag_name))
+        AssetName = [string]$asset.name
+        Url = [string]$asset.browser_download_url
+        Sha256 = $sha
+    }
+}
+
+function Test-GitSignature([string]$Path) {
+    # Pin the signer's subject, never a thumbprint: the certificate is
+    # short-lived and timestamped, so the thumbprint changes every build.
+    try {
+        $sig = Get-AuthenticodeSignature -LiteralPath $Path
+    } catch {
+        Warn "could not read the signature of $Path`: $($_.Exception.Message)"
+        return $false
+    }
+    if ($sig.Status -ne 'Valid') {
+        Warn "the Git installer signature is $($sig.Status), not Valid"
+        return $false
+    }
+    if ($sig.SignerCertificate.Subject -notmatch 'Johannes Schindelin') {
+        Warn "the Git installer is signed by an unexpected publisher: $($sig.SignerCertificate.Subject)"
+        return $false
+    }
+    Say 'Git installer signature verified'
+    return $true
+}
+
 function Install-Git {
     # Reinstalling over a working copy costs ~40s and rewrites a machine-wide
-    # installation for nothing: this Setup is not Git's update channel. Only a
-    # missing or older copy is worth touching, and a copy without bash.exe does
-    # not count as installed even at the same version, because Git Bash is the
-    # only reason Hermes needs Git at all.
+    # installation for nothing. Only a missing or older copy is worth touching,
+    # and a copy without bash.exe does not count as installed even at the same
+    # version, because Git Bash is the only reason Hermes needs Git at all.
+    # -Force skips that judgement, which is how an administrator pins a version.
     $local = Get-InstalledGit
-    if ($local -and $script:ForceInstall) {
-        Say "force install requested; reinstalling over Git for Windows $($local.Reported)"
-    } elseif ($local) {
-        $cmp = Compare-VersionParts $local.Version (ConvertTo-VersionParts $Version)
-        if ($null -ne $cmp -and $cmp -ge 0 -and $local.Bash) {
-            Say "Git for Windows $($local.Reported) is already installed at $($local.Path); skipping"
-            return 0
-        }
-        if ($null -ne $cmp -and $cmp -ge 0 -and -not $local.Bash) {
-            Say "Git for Windows $($local.Reported) is installed at $($local.Path) without bash.exe; reinstalling"
-        } else {
-            Say "Git for Windows $($local.Reported) is older than $Version; upgrading"
+    $remote = $null
+
+    if ($Mode -eq 'latest') {
+        Say 'resolving the current Git for Windows release'
+        try {
+            $remote = Get-LatestGitRelease
+        } catch {
+            Warn "could not query the Git for Windows releases: $($_.Exception.Message)"
         }
     }
 
-    $exe = Join-Path $PayloadDir $AssetName
-    if (-not (Test-Path -LiteralPath $exe)) {
-        Warn "Git payload missing: $exe"
-        return 1
+    # Decide before downloading 75MB, not after.
+    $target = if ($remote) { $remote.Version } else { ConvertTo-VersionParts $Version }
+    $label = if ($remote) { "Git for Windows $($remote.Tag)" } else { "Git for Windows $Version" }
+    if ($local -and $script:ForceInstall) {
+        Say "force install requested; reinstalling over $($local.Reported)"
+    } elseif ($local -and $null -ne $target) {
+        $cmp = Compare-VersionParts $local.Version $target
+        if ($null -ne $cmp -and $cmp -ge 0 -and $local.Bash) {
+            Say "$($local.Reported) is already installed at $($local.Path) and not older than $label; skipping"
+            return 0
+        }
+        if ($null -ne $cmp -and $cmp -ge 0 -and -not $local.Bash) {
+            Say "$($local.Reported) is installed at $($local.Path) without bash.exe; reinstalling"
+        } else {
+            Say "$($local.Reported) is older than $target; upgrading"
+        }
     }
-    if ($Sha256 -and (Get-Sha256 $exe) -ne $Sha256.ToLowerInvariant()) {
-        Warn "Git payload hash mismatch for $AssetName"
-        return 1
+
+    $exe = $null
+    if ($remote) {
+        $exe = Join-Path $env:TEMP $remote.AssetName
+        $ProgressPreference = 'SilentlyContinue'
+        try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch { }
+        Say "downloading $($remote.Url)"
+        try {
+            Invoke-WebRequest -Uri $remote.Url -OutFile $exe -UseBasicParsing -TimeoutSec 1800
+        } catch {
+            Warn "could not download the Git installer: $($_.Exception.Message)"
+            $exe = $null
+        }
+        if ($exe) {
+            if ($remote.Sha256) {
+                if ((Get-Sha256 $exe) -ne $remote.Sha256) {
+                    Warn 'the downloaded Git installer does not match the published SHA-256'
+                    $exe = $null
+                }
+            } else {
+                Warn 'the release publishes no SHA-256 for this asset; relying on the signature'
+            }
+        }
+        if ($exe -and -not (Test-GitSignature $exe)) { $exe = $null }
+        if (-not $exe) { Warn 'falling back to the Git for Windows bundled in this Setup' }
     }
-    Say "installing Git for Windows $Version"
+
+    if (-not $exe) {
+        # Embedded payload, and the fallback for a download that did not verify.
+        $exe = Join-Path $PayloadDir $AssetName
+        if (-not (Test-Path -LiteralPath $exe)) {
+            Warn "Git payload missing: $exe"
+            return 1
+        }
+        if ($Sha256 -and (Get-Sha256 $exe) -ne $Sha256.ToLowerInvariant()) {
+            Warn "Git payload hash mismatch for $AssetName"
+            return 1
+        }
+    }
+
+    Say "installing $label"
     $installerArgs = @(
         '/VERYSILENT', '/NORESTART', '/NOCANCEL', '/SP-',
         '/CLOSEAPPLICATIONS', '/RESTARTAPPLICATIONS',
