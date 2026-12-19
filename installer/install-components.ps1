@@ -27,6 +27,9 @@ param(
     [string]$Sha256 = '',
     [string]$AssetName = '',
     [ValidateSet('embedded', 'latest')][string]$Mode = 'embedded',
+    # '1' reinstalls even when the same version is already on the machine, which
+    # is how an administrator pins a component up or down on purpose.
+    [string]$Force = '0',
     [string]$ContractPath = '',
     # Internal: set on the de-elevated child that does the per-user work.
     [switch]$Child,
@@ -35,6 +38,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:Failures = @()
+$script:ForceInstall = ($Force -eq '1')
 
 function Say([string]$Message) {
     $line = '[{0}] {1}' -f (Get-Date -Format 'HH:mm:ss'), $Message
@@ -49,6 +53,32 @@ function Warn([string]$Message) {
 
 function Get-Sha256([string]$Path) {
     (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+
+function ConvertTo-VersionParts([string]$Text) {
+    # "git version 2.56.1.windows.2" and "2.56.1.2" are the same build, and
+    # "0.76.7" is simply three parts. Take the first token that starts with a
+    # digit, keep its numeric segments only, and compare numbers from there.
+    if (-not $Text) { return $null }
+    $token = ([regex]::Match($Text, '\d[\w.\-]*')).Value
+    if (-not $token) { return $null }
+    $parts = @($token.Split('.') | Where-Object { $_ -match '^\d+$' } | ForEach-Object { [int]$_ })
+    if ($parts.Count -eq 0) { return $null }
+    return , $parts
+}
+
+function Compare-VersionParts($Left, $Right) {
+    # 1 when Left is newer, -1 when older, 0 when the same build. Missing
+    # segments count as zero, so 0.76 and 0.76.0 are the same version.
+    if ($null -eq $Left -or $null -eq $Right) { return $null }
+    $count = [Math]::Max($Left.Count, $Right.Count)
+    for ($i = 0; $i -lt $count; $i++) {
+        $l = if ($i -lt $Left.Count) { $Left[$i] } else { 0 }
+        $r = if ($i -lt $Right.Count) { $Right[$i] } else { 0 }
+        if ($l -gt $r) { return 1 }
+        if ($l -lt $r) { return -1 }
+    }
+    return 0
 }
 
 function Get-PowerShellExe {
@@ -86,7 +116,51 @@ function Invoke-PowerShellFile {
 
 # ------------------------------------------------------------------------ git
 
+function Get-InstalledGit {
+    # What is actually on this machine, as the device shell will find it.
+    $candidates = @()
+    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Git\cmd\git.exe') }
+    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Git\cmd\git.exe') }
+    $git = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
+    if (-not $git) {
+        $cmd = Get-Command git.exe -ErrorAction SilentlyContinue
+        if ($cmd) { $git = $cmd.Source }
+    }
+    if (-not $git) { return $null }
+    $reported = (@(& $git --version) 2>&1) -join ' '
+    $root = Split-Path (Split-Path $git -Parent) -Parent
+    $bash = Join-Path $root 'bin\bash.exe'
+    return [pscustomobject]@{
+        Path = $git
+        Reported = $reported
+        Version = (ConvertTo-VersionParts $reported)
+        Bash = (Test-Path -LiteralPath $bash)
+        BashPath = $bash
+    }
+}
+
 function Install-Git {
+    # Reinstalling over a working copy costs ~40s and rewrites a machine-wide
+    # installation for nothing: this Setup is not Git's update channel. Only a
+    # missing or older copy is worth touching, and a copy without bash.exe does
+    # not count as installed even at the same version, because Git Bash is the
+    # only reason Hermes needs Git at all.
+    $local = Get-InstalledGit
+    if ($local -and $script:ForceInstall) {
+        Say "force install requested; reinstalling over Git for Windows $($local.Reported)"
+    } elseif ($local) {
+        $cmp = Compare-VersionParts $local.Version (ConvertTo-VersionParts $Version)
+        if ($null -ne $cmp -and $cmp -ge 0 -and $local.Bash) {
+            Say "Git for Windows $($local.Reported) is already installed at $($local.Path); skipping"
+            return 0
+        }
+        if ($null -ne $cmp -and $cmp -ge 0 -and -not $local.Bash) {
+            Say "Git for Windows $($local.Reported) is installed at $($local.Path) without bash.exe; reinstalling"
+        } else {
+            Say "Git for Windows $($local.Reported) is older than $Version; upgrading"
+        }
+    }
+
     $exe = Join-Path $PayloadDir $AssetName
     if (-not (Test-Path -LiteralPath $exe)) {
         Warn "Git payload missing: $exe"
@@ -110,26 +184,16 @@ function Install-Git {
         return 1
     }
 
-    $candidates = @()
-    if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'Git\cmd\git.exe') }
-    if (${env:ProgramFiles(x86)}) { $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Git\cmd\git.exe') }
-    $git = $candidates | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-    if (-not $git) {
-        $cmd = Get-Command git.exe -ErrorAction SilentlyContinue
-        if ($cmd) { $git = $cmd.Source }
-    }
-    if (-not $git) {
+    $installed = Get-InstalledGit
+    if (-not $installed) {
         Warn 'git.exe not found after a successful installer exit'
         return 1
     }
-    $reported = (& $git --version) 2>&1
-    Say "git detected: $reported ($git)"
-    $root = Split-Path (Split-Path $git -Parent) -Parent
-    $bash = Join-Path $root 'bin\bash.exe'
-    if (Test-Path -LiteralPath $bash) {
-        Say "bash detected: $bash"
+    Say "git detected: $($installed.Reported) ($($installed.Path))"
+    if ($installed.Bash) {
+        Say "bash detected: $($installed.BashPath)"
     } else {
-        Warn "bash.exe not found under $root; the device shell will stay unavailable"
+        Warn "bash.exe not found under $($installed.Path); the device shell will stay unavailable"
     }
     return 0
 }
@@ -224,6 +288,24 @@ function Resolve-CuaBinary {
     return $null
 }
 
+function Get-CuaInstalled([string]$Binary) {
+    # The driver that is actually resolvable, with the version its own manifest
+    # reports. A binary that cannot answer `manifest` is either too old or a
+    # half-finished install, and neither counts as installed.
+    if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { return $null }
+    $raw = & $Binary manifest 2>&1
+    if ($LASTEXITCODE -ne 0) { return $null }
+    try {
+        $manifest = ($raw -join "`n") | ConvertFrom-Json
+    } catch {
+        return $null
+    }
+    $reported = [string]$manifest.binary_version
+    $version = ConvertTo-VersionParts $reported
+    if ($null -eq $version) { return $null }
+    return [pscustomobject]@{ Path = $Binary; Reported = $reported; Version = $version }
+}
+
 function Test-CuaContract([string]$Binary) {
     if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) {
         Warn 'cua-driver binary not found after install'
@@ -289,6 +371,30 @@ function Invoke-CuaChild([string]$ChildMode) {
             Set-Content -LiteralPath "$ResultPath.started" -Value $stamp -Encoding utf8
         } catch {
             Say "could not write the start marker: $($_.Exception.Message)"
+        }
+    }
+
+    # The same build already on the machine is left alone: the vendor installer
+    # stops the running driver (an active computer-use session dies with it) and
+    # re-registers the machine-wide autostart task. Only "latest" mode skips
+    # this guard, because there the point is to fetch whatever is newer online.
+    if ($script:ForceInstall) {
+        Say 'force install requested; the version guard is off for this run'
+    } elseif ($ChildMode -eq 'embedded' -and $Version) {
+        $present = Get-CuaInstalled (Resolve-CuaBinary)
+        if ($present) {
+            $cmp = Compare-VersionParts $present.Version (ConvertTo-VersionParts $Version)
+            if ($null -ne $cmp -and $cmp -ge 0) {
+                Say "cua-driver $($present.Reported) is already installed at $($present.Path); skipping"
+                if ($ResultPath) {
+                    $skip = @{ exitCode = 0; binary = $present.Path; mode = $ChildMode; skipped = $true } | ConvertTo-Json -Compress
+                    try { Set-Content -LiteralPath $ResultPath -Value $skip -Encoding utf8 } catch {
+                        Say "could not write the result file: $($_.Exception.Message)"
+                    }
+                }
+                return 0
+            }
+            Say "cua-driver $($present.Reported) is older than $Version; upgrading"
         }
     }
 
@@ -358,6 +464,7 @@ function Install-Cua {
         '-LogPath', "`"$LogPath`"",
         '-ResultPath', "`"$result`"",
         '-Mode', $Mode,
+        '-Force', "$Force",
         '-Version', "`"$Version`"",
         '-Sha256', "`"$Sha256`"",
         '-AssetName', "`"$AssetName`"",
@@ -366,6 +473,23 @@ function Install-Cua {
 
     $session = Get-InteractiveSession
     Say ("signed-in user: {0} ({1})" -f $session.User, $session.ProfilePath)
+
+    # Same answer as the child gives, but before the dispatch: there is no
+    # reason to spend the hand-off timeout and stop a working driver.
+    if (-not $script:ForceInstall -and $Mode -eq 'embedded' -and $Version) {
+        $present = Get-CuaInstalled (Resolve-CuaBinary -ProfilePath $session.ProfilePath)
+        if ($present) {
+            $cmp = Compare-VersionParts $present.Version (ConvertTo-VersionParts $Version)
+            if ($null -ne $cmp -and $cmp -ge 0) {
+                if (Test-CuaContract -Binary $present.Path) {
+                    Say 'cua-driver already installed at this version; nothing to do'
+                    return 0
+                }
+                Say 'the installed cua-driver does not satisfy the contract; reinstalling'
+            }
+        }
+    }
+
     Say 'dispatching the per-user cua-driver install into the interactive session'
 
     $wrapper = Join-Path $env:TEMP 'HermesLight-cua-dispatch.vbs'
