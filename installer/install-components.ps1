@@ -52,6 +52,16 @@ function Get-Sha256([string]$Path) {
 }
 
 function Get-PowerShellExe {
+    # The Setup is a 32-bit NSIS stub, so this script runs under WOW64 and
+    # System32 resolves to SysWOW64: a child started here is 32-bit too. The
+    # vendor installer picks its release by PROCESSOR_ARCHITECTURE, which then
+    # reads "x86" and it aborts with "unsupported Windows architecture: x86"
+    # even though the machine is AMD64. Sysnative is the only 64-bit view of
+    # System32 a 32-bit process has, so children run native from here.
+    if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+        $native = Join-Path $env:SystemRoot 'Sysnative\WindowsPowerShell\v1.0\powershell.exe'
+        if (Test-Path -LiteralPath $native) { return $native }
+    }
     Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
 }
 
