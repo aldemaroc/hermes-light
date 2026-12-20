@@ -43,6 +43,15 @@ ShowInstDetails show
 Page custom ComponentsPage ComponentsPageLeave
 !insertmacro MUI_PAGE_INSTFILES
 
+; Finish page: opt-out "Start Hermes Light", checked by default. MUI only shows
+; the run checkbox when MUI_FINISHPAGE_RUN is defined; the RUN_FUNCTION overrides
+; its Exec action so the app is activated through the shell broker (medium IL),
+; never launched elevated. Do NOT define MUI_FINISHPAGE_RUN_NOTCHECKED.
+!define MUI_FINISHPAGE_RUN "powershell.exe"
+!define MUI_FINISHPAGE_RUN_FUNCTION "LaunchHermesAfterFinish"
+!define MUI_FINISHPAGE_RUN_TEXT "Start Hermes Light"
+!insertmacro MUI_PAGE_FINISH
+
 Var GitCheckbox
 Var CuaCheckbox
 Var GitForce
@@ -226,6 +235,15 @@ Function ComponentsPageLeave
   ${EndIf}
 FunctionEnd
 
+Function LaunchHermesAfterFinish
+  ; MUI Finish-page run callback. $PLUGINSDIR still exists while the Finish page
+  ; is up and is removed after the window closes. The PowerShell helper activates
+  ; the MSIX through its shell broker so Hermes starts non-elevated in the
+  ; interactive session, after the driver and daemon are fully installed.
+  nsExec::ExecToLog 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$PLUGINSDIR\launch-app.ps1"'
+  Pop $0
+FunctionEnd
+
 Section "Hermes Light" SEC_APP
   SetOutPath "$PLUGINSDIR"
   SetOverwrite on
@@ -233,6 +251,7 @@ Section "Hermes Light" SEC_APP
   File "HermesLight-win.msixbundle"
   File "install.ps1"
   File "install-components.ps1"
+  File "launch-app.ps1"
   File "contract.json"
 
   SetOutPath "$PLUGINSDIR\components"
