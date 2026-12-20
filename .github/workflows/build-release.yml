@@ -321,6 +321,7 @@ jobs:
           cp installer/HermesLight-testcert.cer installer-payload/
           cp installer/install.ps1 installer-payload/
           cp installer/install-components.ps1 installer-payload/
+          cp installer/launch-app.ps1 installer-payload/
           cp installer/HermesLight-Setup.nsi installer-payload/
           # Optional components, resolved and verified by the `components` job.
           for required in components.nsi components.lock.json contract.json; do
