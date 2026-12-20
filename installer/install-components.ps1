@@ -114,6 +114,46 @@ function Invoke-PowerShellFile {
     return $process.ExitCode
 }
 
+function Invoke-CuaNative {
+    # cua-driver prints an informational telemetry banner on STDERR on every
+    # first-run/default invocation. Under $ErrorActionPreference='Stop', merging
+    # that stream with 2>&1 turns the banner's ErrorRecord into a terminating
+    # NativeCommandError, even though the exit code is 0 and stdout is valid JSON.
+    # Launch via ProcessStartInfo so PowerShell never sees stderr as an error
+    # stream, and keep stdout (the JSON) separate from stderr (the banner).
+    param(
+        [Parameter(Mandatory)][string]$FilePath,
+        [string]$ArgumentLine = '',
+        [int]$TimeoutMs = 120000
+    )
+    if (-not (Test-Path -LiteralPath $FilePath)) {
+        return [pscustomobject]@{ ExitCode = -1; Output = ''; Error = "missing binary: $FilePath" }
+    }
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = $ArgumentLine
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    try {
+        $p = [System.Diagnostics.Process]::Start($psi)
+    } catch {
+        return [pscustomobject]@{ ExitCode = -1; Output = ''; Error = $_.Exception.Message }
+    }
+    # Drain stdout (manifest JSON, ~15KB) to EOF first; stderr is only the short
+    # banner and fits its pipe buffer, so reading it after cannot deadlock. This
+    # mirrors Invoke-PowerShellFile, which captures the vendor child the same way.
+    $stdout = $p.StandardOutput.ReadToEnd()
+    $stderr = $p.StandardError.ReadToEnd()
+    if (-not $p.WaitForExit($TimeoutMs)) {
+        try { $p.Kill() } catch { }
+    }
+    $code = $p.ExitCode
+    try { $p.Dispose() } catch { }
+    return [pscustomobject]@{ ExitCode = $code; Output = $stdout; Error = $stderr }
+}
+
 # ------------------------------------------------------------------------ git
 
 function Get-InstalledGit {
@@ -422,10 +462,10 @@ function Get-CuaInstalled([string]$Binary) {
     # reports. A binary that cannot answer `manifest` is either too old or a
     # half-finished install, and neither counts as installed.
     if (-not $Binary -or -not (Test-Path -LiteralPath $Binary)) { return $null }
-    $raw = & $Binary manifest 2>&1
-    if ($LASTEXITCODE -ne 0) { return $null }
+    $r = Invoke-CuaNative -FilePath $Binary -ArgumentLine 'manifest'
+    if ($r.ExitCode -ne 0) { return $null }
     try {
-        $manifest = ($raw -join "`n") | ConvertFrom-Json
+        $manifest = $r.Output | ConvertFrom-Json
     } catch {
         return $null
     }
@@ -440,13 +480,13 @@ function Test-CuaContract([string]$Binary) {
         Warn 'cua-driver binary not found after install'
         return $false
     }
-    $raw = & $Binary manifest 2>&1
-    if ($LASTEXITCODE -ne 0) {
-        Warn "cua-driver manifest exited $LASTEXITCODE"
+    $r = Invoke-CuaNative -FilePath $Binary -ArgumentLine 'manifest'
+    if ($r.ExitCode -ne 0) {
+        Warn "cua-driver manifest exited $($r.ExitCode)"
         return $false
     }
     try {
-        $manifest = ($raw -join "`n") | ConvertFrom-Json
+        $manifest = $r.Output | ConvertFrom-Json
     } catch {
         Warn "cua-driver manifest did not return JSON"
         return $false
@@ -578,19 +618,32 @@ function Start-CuaDaemonBestEffort {
     # `kick` starts that exact wrapper in this session without a logoff.
     $exe = Resolve-CuaBinary
     if (-not $exe) { return }
-    try {
-        & $exe autostart kick 2>&1 | Out-Null
-        Start-Sleep -Seconds 4
-        $status = (& $exe status 2>&1 | Out-String)
-        if ($status -match 'daemon is running') {
-            Say 'cua-driver daemon started for this session'
-            return
-        }
-        & schtasks.exe /run /tn 'cua-driver-serve' 2>&1 | Out-Null
-        Start-Sleep -Seconds 4
-        Say 'cua-driver daemon start requested through the autostart task'
-    } catch {
-        Say "could not start the cua-driver daemon: $($_.Exception.Message); 'cua-driver autostart kick' or a logon starts it"
+    # Every call goes through Invoke-CuaNative: the telemetry banner on stderr
+    # must not abort this under ErrorActionPreference=Stop.
+    $status = Invoke-CuaNative -FilePath $exe -ArgumentLine 'status'
+    if ($status.Output -match 'daemon is running') {
+        Say 'cua-driver daemon already running'
+        return
+    }
+
+    [void](Invoke-CuaNative -FilePath $exe -ArgumentLine 'autostart kick')
+    Start-Sleep -Seconds 4
+    $status = Invoke-CuaNative -FilePath $exe -ArgumentLine 'status'
+
+    if ($status.Output -notmatch 'daemon is running') {
+        # On a clean machine the Highest task does not exist: the vendor was run
+        # with -NoAutoStart and only re-registers a task it already found. Create
+        # it (this process is elevated), then kick again.
+        [void](Invoke-CuaNative -FilePath $exe -ArgumentLine 'autostart enable')
+        [void](Invoke-CuaNative -FilePath $exe -ArgumentLine 'autostart kick')
+        Start-Sleep -Seconds 5
+        $status = Invoke-CuaNative -FilePath $exe -ArgumentLine 'status'
+    }
+
+    if ($status.Output -match 'daemon is running') {
+        Say 'cua-driver daemon started for this session'
+    } else {
+        Say "cua-driver daemon not up yet; a logon or 'cua-driver autostart kick' starts it"
     }
 }
 
