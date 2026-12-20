@@ -338,6 +338,14 @@ function Get-InteractiveSession {
     }
 }
 
+function Get-WrapperShellExe {
+    # The wrapper is run by WScript through explorer, so its interpreter path is
+    # resolved by a 64-bit process on x64 Windows. Embed the literal System32
+    # path and never Sysnative: Sysnative exists only inside a 32-bit process, so
+    # WScript fails with 80070002 ("cannot find the file specified").
+    Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+}
+
 function New-DispatchWrapper {
     # explorer.exe launches a bare path and nothing else: given an executable
     # plus arguments it opens a folder window and exits, which is exactly the
@@ -345,11 +353,18 @@ function New-DispatchWrapper {
     # in this wrapper. It is a .vbs, not a .cmd, because WSH can start the child
     # with no console window at all: a console would sit on screen for the whole
     # install and a user could close it mid-way.
-    param([string]$Path, [string]$ArgumentLine, [hashtable]$Target)
+    #
+    # WSH reports failures as a modal dialog, which turns a broken hand-off into
+    # something the user has to dismiss mid-install. Everything here therefore
+    # checks before it runs and leaves the reason in <wrapper>.err for the
+    # elevated parent to log, so the fallback path can take over quietly.
+    param([string]$Path, [string]$ArgumentLine, [string]$Script, [hashtable]$Target)
 
+    $shell = Get-WrapperShellExe
     $lines = @(
         "' Hermes Light: hands the cua-driver install to the signed-in user.",
-        'Set sh = CreateObject("WScript.Shell")'
+        'Set sh = CreateObject("WScript.Shell")',
+        'Set fso = CreateObject("Scripting.FileSystemObject")'
     )
     if ($Target -and $Target.ProfilePath -and ($Target.ProfilePath -ne $env:USERPROFILE)) {
         # UAC was answered by another administrator: aim the install at the
@@ -359,10 +374,27 @@ function New-DispatchWrapper {
         if ($Target.LocalAppData) { $lines += ('env("LOCALAPPDATA") = "{0}"' -f $Target.LocalAppData) }
         $lines += ('env("APPDATA") = "{0}"' -f (Join-Path $Target.ProfilePath 'AppData\Roaming'))
     }
-    $command = '"{0}" {1}' -f (Get-PowerShellExe), $ArgumentLine
+    # Fail into <wrapper>.err instead of a modal WSH dialog: the parent logs it
+    # and installs from its own process, which is the designed fallback.
+    $lines += 'If Not fso.FileExists("' + $shell + '") Then'
+    $lines += '  fso.CreateTextFile(WScript.ScriptFullName & ".err", True).WriteLine "missing interpreter: ' + $shell + '"'
+    $lines += '  WScript.Quit 2'
+    $lines += 'End If'
+    if ($Script) {
+        $lines += 'If Not fso.FileExists("' + $Script + '") Then'
+        $lines += '  fso.CreateTextFile(WScript.ScriptFullName & ".err", True).WriteLine "missing script: ' + $Script + '"'
+        $lines += '  WScript.Quit 2'
+        $lines += 'End If'
+    }
+    $command = '"{0}" {1}' -f $shell, $ArgumentLine
     $lines += ('command = "{0}"' -f $command.Replace('"', '""'))
     # 0 = hidden window, False = do not wait: the parent polls the result files.
+    $lines += 'On Error Resume Next'
     $lines += 'sh.Run command, 0, False'
+    $lines += 'If Err.Number <> 0 Then'
+    $lines += '  fso.CreateTextFile(WScript.ScriptFullName & ".err", True).WriteLine "run failed: " & Err.Number & " " & Err.Description'
+    $lines += '  WScript.Quit 3'
+    $lines += 'End If'
     Set-Content -LiteralPath $Path -Value $lines -Encoding Default
 }
 
@@ -457,11 +489,24 @@ function Test-CuaContract([string]$Binary) {
     return $true
 }
 
+function Write-CuaResult([int]$ExitCode, [string]$Mode, [string]$Binary) {
+    # The elevated parent polls this file. Every exit path has to produce it,
+    # including the cheap failures: a child that returns without one leaves the
+    # parent waiting out its whole 300s deadline on an install that already ended.
+    if (-not $ResultPath) { return }
+    $payload = @{ exitCode = $ExitCode; binary = $Binary; mode = $Mode } | ConvertTo-Json -Compress
+    try {
+        Set-Content -LiteralPath $ResultPath -Value $payload -Encoding utf8
+    } catch {
+        Say "could not write the result file: $($_.Exception.Message)"
+    }
+    Say "cua-driver result: $payload"
+}
+
 function Invoke-CuaChild([string]$ChildMode) {
-    # De-elevated worker. Installs the driver for the logged-on user and writes
-    # the files the elevated parent polls: a start marker the moment this runs
-    # (proof the dispatch reached the interactive session) and the result when
-    # it ends.
+    # De-elevated worker: a start marker the moment this runs (proof the
+    # hand-off reached the interactive session) and a result when it ends,
+    # whatever the end is.
     if ($ResultPath) {
         try {
             $stamp = '{0} pid={1} user={2} profile={3}' -f (Get-Date -Format 'HH:mm:ss'), $PID, $env:USERNAME, $env:USERPROFILE
@@ -471,6 +516,19 @@ function Invoke-CuaChild([string]$ChildMode) {
         }
     }
 
+    $exit = 1
+    try {
+        $exit = Invoke-CuaChildWork -ChildMode $ChildMode
+    } catch {
+        Say "the install failed: $($_.Exception.Message)"
+        $exit = 1
+    } finally {
+        Write-CuaResult -ExitCode $exit -Mode $ChildMode -Binary (Resolve-CuaBinary)
+    }
+    return $exit
+}
+
+function Invoke-CuaChildWork([string]$ChildMode) {
     # The same build already on the machine is left alone: the vendor installer
     # stops the running driver (an active computer-use session dies with it) and
     # re-registers the machine-wide autostart task. Only "latest" mode skips
@@ -483,12 +541,6 @@ function Invoke-CuaChild([string]$ChildMode) {
             $cmp = Compare-VersionParts $present.Version (ConvertTo-VersionParts $Version)
             if ($null -ne $cmp -and $cmp -ge 0) {
                 Say "cua-driver $($present.Reported) is already installed at $($present.Path); skipping"
-                if ($ResultPath) {
-                    $skip = @{ exitCode = 0; binary = $present.Path; mode = $ChildMode; skipped = $true } | ConvertTo-Json -Compress
-                    try { Set-Content -LiteralPath $ResultPath -Value $skip -Encoding utf8 } catch {
-                        Say "could not write the result file: $($_.Exception.Message)"
-                    }
-                }
                 return 0
             }
             Say "cua-driver $($present.Reported) is older than $Version; upgrading"
@@ -529,15 +581,6 @@ function Invoke-CuaChild([string]$ChildMode) {
     $argumentLine = "-Release `"$release`" -NoConnect -NoTest -NoAutoStart"
     $exit = Invoke-PowerShellFile -Script $installer -ArgumentLine $argumentLine -LogFile $LogPath
     Say "cua-driver installer exit code $exit"
-
-    $binary = Resolve-CuaBinary
-    $result = @{ exitCode = $exit; binary = $binary; mode = $ChildMode } | ConvertTo-Json -Compress
-    if ($ResultPath) {
-        try { Set-Content -LiteralPath $ResultPath -Value $result -Encoding utf8 } catch {
-            Say "could not write the result file: $($_.Exception.Message)"
-        }
-    }
-    Say "cua-driver result: $result"
     return $exit
 }
 
@@ -590,9 +633,10 @@ function Install-Cua {
     Say 'dispatching the per-user cua-driver install into the interactive session'
 
     $wrapper = Join-Path $env:TEMP 'HermesLight-cua-dispatch.vbs'
+    Remove-Item -LiteralPath "$wrapper.err" -ErrorAction SilentlyContinue
     $dispatched = $false
     try {
-        New-DispatchWrapper -Path $wrapper -ArgumentLine $childArgs -Target $session
+        New-DispatchWrapper -Path $wrapper -ArgumentLine $childArgs -Script $PSCommandPath -Target $session
         Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') -ArgumentList "`"$wrapper`""
         $dispatched = $true
     } catch {
@@ -609,6 +653,9 @@ function Install-Cua {
             Start-Sleep -Milliseconds 500
         }
         if (-not (Test-Path -LiteralPath $started)) {
+            if (Test-Path -LiteralPath "$wrapper.err") {
+                Say "the hand-off did not start: $((Get-Content -LiteralPath "$wrapper.err" -Raw).Trim())"
+            }
             Warn 'the interactive session never started the cua-driver install'
         } else {
             $stamp = (Get-Content -LiteralPath $started -Raw).Trim()
