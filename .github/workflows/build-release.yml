@@ -435,5 +435,9 @@ jobs:
             dist-assets/components.lock.json
             dist-assets/SHA256SUMS.txt
           fail_on_unmatched_files: false
+          # A workflow_dispatch rebuild of an already-published tag (higher quad
+          # override) replaces the same-named Setup/feed assets instead of
+          # failing the upload with "asset already exists".
+          overwrite_files: true
           draft: false
           prerelease: false
