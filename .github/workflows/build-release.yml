@@ -137,8 +137,10 @@ jobs:
           set -euo pipefail
           # Windows runners ship core.autocrlf=true, which rewrites the patch's
           # context lines and makes it unapplicable. Force LF for this apply.
-          git -c core.autocrlf=false apply --whitespace=nowarn \
-            ../builder/patches/0001-hermes-light.patch
+          for p in ../builder/patches/*.patch; do
+            echo "applying $p"
+            git -c core.autocrlf=false apply --whitespace=nowarn "$p"
+          done
 
       - uses: actions/setup-node@v4
         with:

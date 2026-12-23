@@ -1,0 +1,257 @@
+diff --git a/apps/desktop/electron/connection-registry.ts b/apps/desktop/electron/connection-registry.ts
+index a7314164..1ddc60a9 100644
+--- a/apps/desktop/electron/connection-registry.ts
++++ b/apps/desktop/electron/connection-registry.ts
+@@ -48,11 +48,25 @@ import {
+ } from './connection-config'
+ import type { RosterProfileMetadata } from './connection-registry-profile-metadata'
+ import { matchingConnectionId, type StoredRoute } from './connection-route-identity'
++import { INSTALL_STAMP } from './install-stamp'
+ 
+ export const REGISTRY_VERSION = 2
+ 
+ export const LOCAL_CONNECTION_ID = 'local'
+ 
++/**
++ * True for the Hermes Light (remote-only) artifact. Light ships no local
++ * runtime, so its default registry must not seed a local "This device" entry
++ * and local spawn/warm paths short-circuit to remote-only.
++ */
++export function isLightDesktopVariant(): boolean {
++  if (INSTALL_STAMP?.payload === 'light') {
++    return true
++  }
++
++  return typeof process !== 'undefined' && Boolean(process.env) && process.env.HERMES_DESKTOP_VARIANT === 'light'
++}
++
+ /** Connection kinds. 'cloud' is remote-shaped (see modeIsRemoteLike) but keeps
+  * its provenance so the UI can render the right card and updates can skip
+  * platform-managed instances. */
+@@ -630,6 +644,11 @@ export function resolveRegistryLocalRoute(
+   const profileKey = raw || 'default'
+   const concrete = raw.length > 0
+ 
++  // Hermes Light is remote-only: never route a local request to a local spawn.
++  if (isLightDesktopVariant()) {
++    return { delegate: false, poolKey: profileKey, refuse: 'Hermes Light is remote-only and has no local runtime.' }
++  }
++
+   // The Nous auth host (the local gateway that mints Hermes Cloud passes) is THIS machine's default
+   // profile, always: a remote override saved for it, or a remote primary, must not route it there.
+   // Delegating would follow the primary's route, which for a Cloud primary is the very boot waiting
+@@ -1082,6 +1101,11 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
+   const kind = input.kind
+ 
+   if (kind === 'local') {
++    // Hermes Light is remote-only: it has no local connection to save or edit.
++    if (isLightDesktopVariant()) {
++      throw new Error('Hermes Light is remote-only and has no local connection.')
++    }
++
+     // The local entry is managed by the app; only its label is editable.
+     return { id: LOCAL_CONNECTION_ID, kind: 'local', label }
+   }
+@@ -1308,10 +1332,11 @@ function localEntry(label = 'This device'): RegistryConnection {
+ 
+ /**
+  * Coerce arbitrary parsed JSON into a valid registry: version stamped, a
+- * local entry guaranteed, labels de-duplicated defensively (suffix, never
+- * drop), primary always pointing at an existing entry. A hand-edited or
+- * corrupt file degrades to a minimal local-only registry rather than
+- * throwing at boot.
++ * local entry guaranteed (except on the remote-only Hermes Light build),
++ * labels de-duplicated defensively (suffix, never drop), primary always
++ * pointing at an existing entry. A hand-edited or corrupt file degrades to a
++ * minimal local-only (or, on Light, empty) registry rather than throwing at
++ * boot.
+  */
+ /** The machine-sync fields a remote/cloud row carries (absent when malformed). */
+ export function cloudMachineFields(
+@@ -1476,12 +1501,17 @@ export function normalizeRegistry(raw: unknown): ConnectionRegistry {
+     }
+   }
+ 
+-  if (!connections.some(c => c.kind === 'local')) {
++  // Hermes Light has no local runtime, so it never seeds a local entry.
++  if (!isLightDesktopVariant() && !connections.some(c => c.kind === 'local')) {
+     connections.unshift(localEntry())
+   }
+ 
+   const storedPrimary = String(parsed.primary || '').trim()
+-  const primary = connections.some(c => c.id === storedPrimary) ? storedPrimary : LOCAL_CONNECTION_ID
++  const primary = connections.some(c => c.id === storedPrimary)
++    ? storedPrimary
++    : isLightDesktopVariant()
++      ? connections[0]?.id || ''
++      : LOCAL_CONNECTION_ID
+   const storedLastUsed = String(parsed.lastUsed || '').trim()
+ 
+   const normalized: ConnectionRegistry = {
+@@ -1686,7 +1716,12 @@ export function removeConnection(registry: ConnectionRegistry, id: string): Conn
+     throw new Error('The local connection cannot be removed.')
+   }
+ 
+-  const primary = registry.primary === id ? LOCAL_CONNECTION_ID : registry.primary
++  const primary =
++    registry.primary === id
++      ? isLightDesktopVariant()
++        ? registry.connections.find(c => c.id !== id)?.id || ''
++        : LOCAL_CONNECTION_ID
++      : registry.primary
+   const link = cloudMachineLink(target)
+ 
+   const disconnectedCloudMachines = link
+@@ -1740,6 +1775,11 @@ export function reconcileAppliedGlobalConnection(
+ 
+   if (!modeIsRemoteLike(mode)) {
+     if (mode === 'local') {
++      // Hermes Light has no local runtime to make primary.
++      if (isLightDesktopVariant()) {
++        return registry
++      }
++
+       return { ...registry, primary: LOCAL_CONNECTION_ID, lastUsed: LOCAL_CONNECTION_ID }
+     }
+ 
+diff --git a/apps/desktop/electron/gateway-connections-store.ts b/apps/desktop/electron/gateway-connections-store.ts
+index 8fb44101..aa4601d1 100644
+--- a/apps/desktop/electron/gateway-connections-store.ts
++++ b/apps/desktop/electron/gateway-connections-store.ts
+@@ -47,6 +47,7 @@ import { normalizeRemoteBaseUrl } from './connection-config'
+ import {
+   connectionIdForLabel,
+   type ConnectionRegistry,
++  isLightDesktopVariant,
+   LOCAL_CONNECTION_ID,
+   migrateV1ToRegistry,
+   normalizeRegistry,
+@@ -438,8 +439,11 @@ export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionR
+ 
+   const quarantined = [...(store.quarantined || []), ...(incoming.quarantined || [])].slice(0, REGISTRY_QUARANTINE_CAP)
+   const mapId = (id: string) => idMap.get(id) || LOCAL_CONNECTION_ID
++  const light = isLightDesktopVariant()
+   // A store value still at its default is no one's choice yet; Desktop's is.
+-  const primary = store.primary === LOCAL_CONNECTION_ID ? mapId(incoming.primary) : store.primary
++  // Hermes Light has no local entry, so its default primary is empty.
++  const primary =
++    store.primary === LOCAL_CONNECTION_ID || (light && !store.primary) ? mapId(incoming.primary) : store.primary
+   const lastUsed = store.lastUsed === store.primary ? mapId(incoming.lastUsed) : store.lastUsed
+ 
+   const disconnectedCloudMachines = normalizeDisconnectedCloudMachines([
+@@ -744,7 +748,14 @@ export function readLegacyUserDataRegistry(
+     log?.(`[connections] ${file} could not be parsed; it is left in place and imports nothing.`)
+   }
+ 
+-  const registry = read.doc || read.corrupt ? normalizeRegistry(read.doc) : migrateV1ToRegistry(v1Config)
++  // Hermes Light is a fresh remote-only client when it has neither a v2
++  // registry nor a v1 connection.json: never seed a local entry for it.
++  const registry =
++    read.doc || read.corrupt
++      ? normalizeRegistry(read.doc)
++      : isLightDesktopVariant() && !fs.existsSync(path.join(userData, 'connection.json'))
++        ? normalizeRegistry(null)
++        : migrateV1ToRegistry(v1Config)
+ 
+   return reconcileRegistryDrift(registry, v1Config).registry
+ }
+@@ -867,7 +878,7 @@ export function createGatewayConnectionsStore(deps: GatewayConnectionsStoreDeps)
+       })
+ 
+       deps.log?.(
+-        `[connections] imported ${legacy.connections.length - 1} saved connection(s) and ${
++        `[connections] imported ${legacy.connections.filter(connection => connection.kind !== 'local').length} saved connection(s) and ${
+           Object.keys(tokens.tokens).length + Object.keys(tokens.unbound).length
+         } sign-in(s) from ${userDataKey} into ${file}`
+       )
+diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
+index d6fda692..786fca5c 100644
+--- a/apps/desktop/electron/main.ts
++++ b/apps/desktop/electron/main.ts
+@@ -3518,6 +3518,35 @@ function isLightVariant(): boolean {
+   return INSTALL_STAMP?.payload === 'light'
+ }
+ 
++/** The remote-only failure Hermes Light raises instead of spawning a local runtime. */
++function lightRemoteOnlyError(): Error & { isBootstrapFailure?: boolean } {
++  const error: Error & { isBootstrapFailure?: boolean } = new Error(
++    'Hermes Light is remote-only and has no local runtime. Connect to a remote Hermes gateway.'
++  )
++
++  error.isBootstrapFailure = true
++
++  return error
++}
++
++/** First-run placeholder for Hermes Light: no local install to probe or spawn. */
++function lightRemoteOnlyBackend(backendArgs: string[]): ResolvedHermesBackend {
++  return {
++    kind: 'bootstrap-needed',
++    label: 'Hermes Light has no local runtime; connect to a remote gateway',
++    command: null,
++    args: backendArgs,
++    bootstrap: true,
++    env: {},
++    shell: false,
++    activeRoot: ACTIVE_HERMES_ROOT,
++    installStamp: INSTALL_STAMP,
++    isPackaged: IS_PACKAGED,
++    platform: process.platform,
++    local: 'none'
++  }
++}
++
+ /** Invalidate connections and wait for every owned backend before the swap. */
+ async function teardownBundledBackend(): Promise<void> {
+   isQuittingForHandoff = true
+@@ -4667,6 +4696,12 @@ const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog
+ const BOOT_RUNG_PROBE = { hermesHome: HERMES_HOME, onProbeTimeout: 'accept', log: rememberLog } as const
+ 
+ async function resolveHermesBackend(backendArgs: string[], progress?: typeof advanceBootProgress): Promise<ResolvedHermesBackend> {
++  // Hermes Light is remote-only: it ships no local runtime, so never probe or
++  // bootstrap a local install.
++  if (isLightVariant()) {
++    return lightRemoteOnlyBackend(backendArgs)
++  }
++
+   const payload = await runnableBundledPayload(rememberLog, progress)
+ 
+   if (payload) {
+@@ -4865,6 +4900,11 @@ async function ensureRuntime(
+   backend: ResolvedHermesBackend,
+   assertStillOwned: () => void
+ ): Promise<ResolvedHermesBackend> {
++  // Hermes Light has no local payload to spawn (remote-only client).
++  if (isLightVariant()) {
++    throw lightRemoteOnlyError()
++  }
++
+   localBackendLifecycle.assertCanStart()
+   assertStillOwned()
+ 
+@@ -9794,6 +9834,13 @@ async function ensureRegistryBackend(
+   const passive = Boolean(opts.passive)
+   const registry = readDesktopConnectionsRegistry()
+   const id = registryDialConnectionId(connectionId, registry.primary)
++
++  // Hermes Light is remote-only: a local dial short-circuits instead of
++  // trying to warm/spawn a local runtime that does not exist in this artifact.
++  if (isLightVariant() && id === LOCAL_CONNECTION_ID) {
++    throw lightRemoteOnlyError()
++  }
++
+   const source = registry.connections.find(c => c.id === id)
+ 
+   if (!source) {
+@@ -10644,6 +10691,11 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
+     directoryExists(path.join(HERMES_HOME, 'profiles', key))
+   )
+ 
++  // Hermes Light has no local runtime; pooled local profiles cannot spawn.
++  if (isLightVariant()) {
++    throw lightRemoteOnlyError()
++  }
++
+   const preflightOnce = { ran: false }
+ 
+   const connection = await launchedProfiles.startLocally(profile, ensureLocalGateway, async () => {
