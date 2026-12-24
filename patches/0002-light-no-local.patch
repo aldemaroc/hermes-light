@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron/connection-registry.ts b/apps/desktop/electron/connection-registry.ts
-index a7314164..1ddc60a9 100644
+index 1119aab2..79d95cbf 100644
 --- a/apps/desktop/electron/connection-registry.ts
 +++ b/apps/desktop/electron/connection-registry.ts
 @@ -48,11 +48,25 @@ import {
@@ -28,7 +28,7 @@ index a7314164..1ddc60a9 100644
  /** Connection kinds. 'cloud' is remote-shaped (see modeIsRemoteLike) but keeps
   * its provenance so the UI can render the right card and updates can skip
   * platform-managed instances. */
-@@ -630,6 +644,11 @@ export function resolveRegistryLocalRoute(
+@@ -632,6 +646,11 @@ export function resolveRegistryLocalRoute(
    const profileKey = raw || 'default'
    const concrete = raw.length > 0
  
@@ -40,7 +40,7 @@ index a7314164..1ddc60a9 100644
    // The Nous auth host (the local gateway that mints Hermes Cloud passes) is THIS machine's default
    // profile, always: a remote override saved for it, or a remote primary, must not route it there.
    // Delegating would follow the primary's route, which for a Cloud primary is the very boot waiting
-@@ -1082,6 +1101,11 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
+@@ -1111,6 +1130,11 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
    const kind = input.kind
  
    if (kind === 'local') {
@@ -52,23 +52,7 @@ index a7314164..1ddc60a9 100644
      // The local entry is managed by the app; only its label is editable.
      return { id: LOCAL_CONNECTION_ID, kind: 'local', label }
    }
-@@ -1308,10 +1332,11 @@ function localEntry(label = 'This device'): RegistryConnection {
- 
- /**
-  * Coerce arbitrary parsed JSON into a valid registry: version stamped, a
-- * local entry guaranteed, labels de-duplicated defensively (suffix, never
-- * drop), primary always pointing at an existing entry. A hand-edited or
-- * corrupt file degrades to a minimal local-only registry rather than
-- * throwing at boot.
-+ * local entry guaranteed (except on the remote-only Hermes Light build),
-+ * labels de-duplicated defensively (suffix, never drop), primary always
-+ * pointing at an existing entry. A hand-edited or corrupt file degrades to a
-+ * minimal local-only (or, on Light, empty) registry rather than throwing at
-+ * boot.
-  */
- /** The machine-sync fields a remote/cloud row carries (absent when malformed). */
- export function cloudMachineFields(
-@@ -1476,12 +1501,17 @@ export function normalizeRegistry(raw: unknown): ConnectionRegistry {
+@@ -1501,12 +1525,17 @@ export function normalizeRegistry(raw: unknown): ConnectionRegistry {
      }
    }
  
@@ -88,7 +72,7 @@ index a7314164..1ddc60a9 100644
    const storedLastUsed = String(parsed.lastUsed || '').trim()
  
    const normalized: ConnectionRegistry = {
-@@ -1686,7 +1716,12 @@ export function removeConnection(registry: ConnectionRegistry, id: string): Conn
+@@ -1711,7 +1740,12 @@ export function removeConnection(registry: ConnectionRegistry, id: string): Conn
      throw new Error('The local connection cannot be removed.')
    }
  
@@ -102,7 +86,7 @@ index a7314164..1ddc60a9 100644
    const link = cloudMachineLink(target)
  
    const disconnectedCloudMachines = link
-@@ -1740,6 +1775,11 @@ export function reconcileAppliedGlobalConnection(
+@@ -1772,6 +1806,11 @@ export function reconcileAppliedGlobalConnection(
  
    if (!modeIsRemoteLike(mode)) {
      if (mode === 'local') {
@@ -115,7 +99,7 @@ index a7314164..1ddc60a9 100644
      }
  
 diff --git a/apps/desktop/electron/gateway-connections-store.ts b/apps/desktop/electron/gateway-connections-store.ts
-index 8fb44101..aa4601d1 100644
+index 72c57322..3a35f4b1 100644
 --- a/apps/desktop/electron/gateway-connections-store.ts
 +++ b/apps/desktop/electron/gateway-connections-store.ts
 @@ -47,6 +47,7 @@ import { normalizeRemoteBaseUrl } from './connection-config'
@@ -126,7 +110,7 @@ index 8fb44101..aa4601d1 100644
    LOCAL_CONNECTION_ID,
    migrateV1ToRegistry,
    normalizeRegistry,
-@@ -438,8 +439,11 @@ export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionR
+@@ -440,8 +441,11 @@ export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionR
  
    const quarantined = [...(store.quarantined || []), ...(incoming.quarantined || [])].slice(0, REGISTRY_QUARANTINE_CAP)
    const mapId = (id: string) => idMap.get(id) || LOCAL_CONNECTION_ID
@@ -139,7 +123,7 @@ index 8fb44101..aa4601d1 100644
    const lastUsed = store.lastUsed === store.primary ? mapId(incoming.lastUsed) : store.lastUsed
  
    const disconnectedCloudMachines = normalizeDisconnectedCloudMachines([
-@@ -744,7 +748,14 @@ export function readLegacyUserDataRegistry(
+@@ -759,7 +763,14 @@ export function readLegacyUserDataRegistry(
      log?.(`[connections] ${file} could not be parsed; it is left in place and imports nothing.`)
    }
  
@@ -155,7 +139,7 @@ index 8fb44101..aa4601d1 100644
  
    return reconcileRegistryDrift(registry, v1Config).registry
  }
-@@ -867,7 +878,7 @@ export function createGatewayConnectionsStore(deps: GatewayConnectionsStoreDeps)
+@@ -883,7 +894,7 @@ export function createGatewayConnectionsStore(deps: GatewayConnectionsStoreDeps)
        })
  
        deps.log?.(
@@ -165,11 +149,11 @@ index 8fb44101..aa4601d1 100644
          } sign-in(s) from ${userDataKey} into ${file}`
        )
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index d6fda692..786fca5c 100644
+index 243d8da2..e6935827 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -3518,6 +3518,35 @@ function isLightVariant(): boolean {
-   return INSTALL_STAMP?.payload === 'light'
+@@ -3502,6 +3502,35 @@ function resolveUpdaterChannelFromStamp(): string {
+   return packagedReleaseChannel(INSTALL_STAMP) ?? 'stable'
  }
  
 +/** The remote-only failure Hermes Light raises instead of spawning a local runtime. */
@@ -204,7 +188,7 @@ index d6fda692..786fca5c 100644
  /** Invalidate connections and wait for every owned backend before the swap. */
  async function teardownBundledBackend(): Promise<void> {
    isQuittingForHandoff = true
-@@ -4667,6 +4696,12 @@ const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog
+@@ -4655,6 +4684,12 @@ const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog
  const BOOT_RUNG_PROBE = { hermesHome: HERMES_HOME, onProbeTimeout: 'accept', log: rememberLog } as const
  
  async function resolveHermesBackend(backendArgs: string[], progress?: typeof advanceBootProgress): Promise<ResolvedHermesBackend> {
@@ -214,10 +198,10 @@ index d6fda692..786fca5c 100644
 +    return lightRemoteOnlyBackend(backendArgs)
 +  }
 +
+   assertLocalBackendAllowed()
    const payload = await runnableBundledPayload(rememberLog, progress)
  
-   if (payload) {
-@@ -4865,6 +4900,11 @@ async function ensureRuntime(
+@@ -4854,6 +4889,11 @@ async function ensureRuntime(
    backend: ResolvedHermesBackend,
    assertStillOwned: () => void
  ): Promise<ResolvedHermesBackend> {
@@ -229,9 +213,9 @@ index d6fda692..786fca5c 100644
    localBackendLifecycle.assertCanStart()
    assertStillOwned()
  
-@@ -9794,6 +9834,13 @@ async function ensureRegistryBackend(
+@@ -9627,6 +9667,13 @@ async function ensureRegistryBackend(
    const passive = Boolean(opts.passive)
-   const registry = readDesktopConnectionsRegistry()
+   const registry = readAvailableConnections()
    const id = registryDialConnectionId(connectionId, registry.primary)
 +
 +  // Hermes Light is remote-only: a local dial short-circuits instead of
@@ -240,10 +224,10 @@ index d6fda692..786fca5c 100644
 +    throw lightRemoteOnlyError()
 +  }
 +
+   assertConnectionAllowed(id)
    const source = registry.connections.find(c => c.id === id)
  
-   if (!source) {
-@@ -10644,6 +10691,11 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
+@@ -10478,6 +10525,11 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
      directoryExists(path.join(HERMES_HOME, 'profiles', key))
    )
  
