@@ -156,6 +156,18 @@ jobs:
           pnpm --version
           pnpm install --filter hermes... --frozen-lockfile
 
+      - name: Stage pinned Git payload (Windows Light)
+        if: startsWith(matrix.target, 'win32-')
+        working-directory: src
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Upstream's before-build hook refuses a Light Windows build whose
+          # apps/desktop/build/portable-git.sfx does not match pm/lock.json.
+          # The upstream bundle pipeline stages it; this direct electron-builder
+          # build does not, so fetch and verify it here.
+          python ../builder/scripts/stage-light-git.py --source . --target "${{ matrix.target }}"
+
       - name: Build + package (light)
         working-directory: src/apps/desktop
         shell: bash
