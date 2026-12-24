@@ -267,7 +267,13 @@ def resolve_cua(out: Path) -> Dict[str, Any]:
     version = CUA_TAG_RE.match(tag).group("version")
     by_name = {asset["name"]: asset for asset in release.get("assets") or []}
 
-    zip_name = f"cua-driver-rs-{version}-windows-x86_64.zip"
+    # Match what install.ps1 will actually request: since 0.85.0 upstream
+    # prefers the slim `-cli.zip` and only falls back to the legacy zip on a
+    # real HTTP 404, which our local Copy-Item patch never triggers. Staging
+    # the legacy zip leaves the installer copying a file that is not there.
+    cli_zip = f"cua-driver-rs-{version}-windows-x86_64-cli.zip"
+    legacy_zip = f"cua-driver-rs-{version}-windows-x86_64.zip"
+    zip_name = cli_zip if cli_zip in by_name else legacy_zip
     sigstore_name = f"{zip_name}.sigstore.json"
     for required in (zip_name, "SHA256SUMS", "install.ps1"):
         if required not in by_name:
