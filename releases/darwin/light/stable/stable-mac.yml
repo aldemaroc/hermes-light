@@ -1,0 +1,18 @@
+{
+  "version": "1.1.1",
+  "files": [
+    {
+      "url": "https://github.com/aldemaroc/hermes-light/releases/download/v1.1.1/HermesLight-1.1.1-mac-arm64.dmg",
+      "sha512": "8JPPS2n2VijEN+85uQTWx96Ff+ZMKI3UW7VDyOPEPrD86tJUp6cQv3ELq9iWHzPltEeVdt7dfVmcd0/AdM3WUA==",
+      "size": 154230104
+    },
+    {
+      "url": "https://github.com/aldemaroc/hermes-light/releases/download/v1.1.1/HermesLight-1.1.1-mac-arm64.zip",
+      "sha512": "z4Vpxwl44jkg4XFWcU9HRVgrqE4Bj5O+P4dhL5N8fTWOILKtXvRmkvFH28vX4u6wIwx/cE8u4mSEh7ToOjQj9A==",
+      "size": 148091173
+    }
+  ],
+  "path": "https://github.com/aldemaroc/hermes-light/releases/download/v1.1.1/HermesLight-1.1.1-mac-arm64.dmg",
+  "sha512": "8JPPS2n2VijEN+85uQTWx96Ff+ZMKI3UW7VDyOPEPrD86tJUp6cQv3ELq9iWHzPltEeVdt7dfVmcd0/AdM3WUA==",
+  "releaseDate": "1970-01-01T00:00:00.000Z"
+}
