@@ -4,8 +4,8 @@
 Layout served to clients (feed branch, via raw.githubusercontent):
   <feed_base>/releases/win32/light/stable/stable.appinstaller
   <feed_base>/releases/darwin/light/stable/stable-mac.yml
-  <feed_base>/releases/linux/stable/stable-linux.yml
-  <feed_base>/releases/linux/stable/stable-linux-arm64.yml
+  <feed_base>/releases/linux/light/stable/stable-linux.yml
+  <feed_base>/releases/linux/light/stable/stable-linux-arm64.yml
 
 Installers live as release assets (immutable per tag):
   https://github.com/<repo>/releases/download/<tag>/<file>
@@ -117,7 +117,7 @@ def main():
     feed_root = out / "feed-tree"
     win_dir = feed_root / "releases/win32/light" / STABLE
     mac_dir = feed_root / "releases/darwin/light" / STABLE
-    linux_dir = feed_root / "releases/linux" / STABLE
+    linux_dir = feed_root / "releases/linux/light" / STABLE
     for d in (win_dir, mac_dir, linux_dir):
         d.mkdir(parents=True, exist_ok=True)
 

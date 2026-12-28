@@ -416,7 +416,7 @@ jobs:
 
             ## Highlights
 
-            - The in-app update check works on Windows without Python: the client reads the feed's `version.json` and compares it with the MSIX version baked into the build.
+            - The in-app update check works on Windows without Python: the client reads the feed descriptor registered for the package and compares its MSIX version with the installed one.
             - The version screen's commit names the upstream commit of `${{ inputs.tag }}` and links to the official repository, instead of a builder commit the upstream repo never had.
             - The Setup can install two optional prerequisites: Git for Windows and the cua-driver. Each offers the payload pinned into this build (offline) or the latest release, verified by published hashes and signatures before use.
             - Windows updates apply again: the staging guard now accepts the package on this repository's release assets, so a descriptor served from the raw feed no longer fails with `MainBundle URI origin mismatch`.

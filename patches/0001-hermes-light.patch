@@ -1,18 +1,23 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index a6f48d49..d9e0a7fe 100644
+index 70ec3b23..6b44e114 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
-@@ -92,7 +92,8 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
+@@ -92,10 +92,10 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
  const feedChannel = channel === 'canary' || channel === 'light-canary' ? 'canary' : 'stable'
  const macFeed = channelRequest ? null : feedContract.darwinFeed(feedChannel, light)
  const publicUrl = feedContract.feedBaseUrl(process.env.CLOUDFLARE_R2_PUBLIC_URL)
--const linuxFeed = channelRequest || light ? null : feedContract.linuxFeed(feedChannel, 'x64')
-+// hermes-light: Light gets a linux feed too.
-+const linuxFeed = channelRequest ? null : feedContract.linuxFeed(feedChannel, 'x64')
+-// Only Canaries publish a Light AppImage feed; a stable Light would poll one that doesn't exist.
+-const linuxFeed = channelRequest || (light && feedChannel !== 'canary')
+-  ? null
+-  : feedContract.linuxFeed(feedChannel, 'x64', light)
++// hermes-light: this fork publishes a Light Linux feed for every release, not
++// only canaries, under the upstream releases/linux/light/<channel> layout the
++// updater (appimage-client) resolves.
++const linuxFeed = channelRequest ? null : feedContract.linuxFeed(feedChannel, 'x64', light)
  const autoUpdateFeed = sideloadAutoUpdateFeed({
    tag: process.env.HERMES_PAYLOAD_TAG,
    store,
-@@ -134,5 +135,8 @@ module.exports = {
+@@ -137,6 +137,9 @@ module.exports = {
            : { provider: 'github', owner, repo, channel }
        ],
    extraMetadata: {
@@ -21,104 +26,29 @@ index a6f48d49..d9e0a7fe 100644
 +    ...(process.env.HERMES_RELEASE_VERSION ? { version: process.env.HERMES_RELEASE_VERSION } : {}),
      name: appNamePascal,
      // Electron reads productName before main.ts pins userData. Only stable
-@@ -284,8 +288,9 @@ module.exports = {
-     extraResources: [
-       { from: 'scripts/update-relaunch-waiter.ps1', to: 'update-relaunch-waiter.ps1' },
-       { from: 'scripts/stage-msix-update.ps1', to: 'stage-msix-update.ps1' },
-+      { from: 'scripts/hermes-light-checker', to: 'hermes-light-checker' },
-       ...(autoUpdateFeed ? [{ from: 'build/Update.appinstaller', to: 'Update.appinstaller' }] : []),
-       // Still packed: Light unpacks it outside the app folder (electron/light-tools.ts).
-       ...(light ? [{ from: 'build/portable-git.sfx', to: 'portable-git.sfx' }] : [])
-     ],
-     ...windowsSigning()
-diff --git a/apps/desktop/electron/app-updater.ts b/apps/desktop/electron/app-updater.ts
-index 83d09ee3..a3edf609 100644
---- a/apps/desktop/electron/app-updater.ts
-+++ b/apps/desktop/electron/app-updater.ts
-@@ -46,6 +46,8 @@ export interface AppInstallerCheck {
-   availability?: string
-   error?: string
-   sourceUri?: string
-+  /** Release tag the feed advertises, when the check read one. */
-+  latestTag?: string
- }
- 
- /**
-@@ -74,7 +76,13 @@ export async function checkAppInstallerUpdate(runner: PayloadPythonRunner): Prom
- }
- 
- export function parseCheckOutput(code: number, stdout: string): AppInstallerCheck {
--  let parsed: { available?: boolean | null; availability?: string; error?: string; source_uri?: string } | null = null
-+  let parsed: {
-+    available?: boolean | null
-+    availability?: string
-+    error?: string
-+    source_uri?: string
-+    latest_tag?: string
-+  } | null = null
- 
-   try {
-     parsed = stdout.trim() ? JSON.parse(stdout) : null
-@@ -87,7 +95,8 @@ export function parseCheckOutput(code: number, stdout: string): AppInstallerChec
-       available: parsed.available,
-       availability: parsed.availability,
-       error: parsed.error,
--      sourceUri: parsed.source_uri
-+      sourceUri: parsed.source_uri,
-+      latestTag: typeof parsed.latest_tag === 'string' && parsed.latest_tag.trim() !== '' ? parsed.latest_tag.trim() : undefined
-     }
-   }
- 
+     // full Desktop (including Store and stable branding) should use Hermes.
 diff --git a/apps/desktop/electron/install-stamp.ts b/apps/desktop/electron/install-stamp.ts
-index d261f9fc..182214bb 100644
+index c3381846..8a2c5325 100644
 --- a/apps/desktop/electron/install-stamp.ts
 +++ b/apps/desktop/electron/install-stamp.ts
-@@ -97,6 +97,18 @@ export interface InstallStamp {
+@@ -97,6 +97,12 @@ export interface InstallStamp {
    signedDmg?: true
    /** Pinned release tag; null for channel builds, one-offs and bootstrap. */
    tag: string | null
 +  /**
-+   * The native MSIX version (year.hour-of-year.seconds.0) of this artifact, on
-+   * Light Windows builds that carry it. `baseVersion`/`displayVersion` are the
-+   * human version (1.0.3), which is not what the App Installer compares.
-+   */
-+  packageVersion?: string
-+  /**
-+   * The update feed origin baked at build time (Light only). The in-process
-+   * check reads its descriptor directly, so it does not depend on
-+   * `updates.desktop_feed_base_url` in the user's config.
++   * The update feed origin baked at build time (Light only), so the updater
++   * (Linux AppImage feed, Windows apply) resolves its descriptor without
++   * depending on `updates.desktop_feed_base_url` in the user's config.
 +   */
 +  feedBaseUrl?: string
  }
  
  declare const __HERMES_INSTALL_STAMP__: InstallStamp
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 97944415..c48f24eb 100644
+index 9446867f..28b941f7 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -3412,15 +3412,17 @@ async function createPackagedUpdateStrategy(): Promise<UpdaterStrategy | null> {
-     }
- 
-     if (appInstallerMod) {
--      const payload: PayloadInfo = requireBundledPayload(mechanism)
--      const handoff = packageUpdateHandoff(payload)
-+      // hermes-light: Light has no bundled payload; checker runs via system python/pwsh helpers.
-+      const payload: PayloadInfo | null = isLightVariant() ? null : requireBundledPayload(mechanism)
-+      const handoff = payload ? packageUpdateHandoff(payload) : { teardown: teardownBundledBackend, restore: restoreBundledBackend }
- 
-       return appInstallerMod.createAppInstallerStrategy(
-         {
--          app, openPath: file => shell.openPath(file), python: payload.storePython,
--          module: 'hermes_cli.windows_appinstaller_update', pythonPath: payloadPythonPath(payload),
-+          app, openPath: file => shell.openPath(file), python: payload ? payload.storePython : 'python',
-+          module: 'hermes_cli.windows_appinstaller_update', pythonPath: payload ? payloadPythonPath(payload) : path.join(process.resourcesPath, 'hermes-light-checker'),
-           env: process.env, channel: resolveUpdaterChannelFromStamp(), light: isLightVariant(),
-           feedBaseUrl: resolveDesktopFeedBaseUrl(), identityName: PRODUCT_IDENTITY.msixAppIdWithOrg,
-+          packageVersion: INSTALL_STAMP?.packageVersion,
-           resourcesPath: process.resourcesPath,
-           appVersion: INSTALL_STAMP?.channelBuild?.windowsVersion ?? app.getVersion(),
-           log: rememberLog, teardownBundledBackend: handoff.teardown, restoreBundledBackend: handoff.restore,
-@@ -3559,7 +3561,10 @@ async function resolveCheckoutUpdateStrategy(): Promise<CheckoutStrategy> {
+@@ -3498,7 +3498,10 @@ async function resolveCheckoutUpdateStrategy(): Promise<CheckoutStrategy> {
   * source.
   */
  function resolveDesktopFeedBaseUrl(): string {
@@ -130,209 +60,6 @@ index 97944415..c48f24eb 100644
  }
  
  /** The updater channel from the baked install stamp ('canary' vs 'stable'). */
-diff --git a/apps/desktop/electron/updater/app-installer-client.ts b/apps/desktop/electron/updater/app-installer-client.ts
-index 5394fe09..a2f9ba51 100644
---- a/apps/desktop/electron/updater/app-installer-client.ts
-+++ b/apps/desktop/electron/updater/app-installer-client.ts
-@@ -8,6 +8,7 @@ import { runAppInstallerChecker } from '../appinstaller-checker'
- import { AppInstallerStrategy, type AppInstallerStrategyDeps, createChannelAppInstallerStrategy } from './app-installer'
- import type { ChannelTarget } from './channel'
- import { verifyPreparedChannelInstaller } from './channel-windows-host'
-+import { lightFeedCheck } from './light-feed-check'
- import { readAppInstallerMainEntry, stageMsixPackage, stageMsixScript } from './msix-stage'
- import { registerUpdateRelaunch, type RelaunchRegistration } from './relaunch'
- import { startUpdateRelaunchWaiter } from './relaunch-waiter'
-@@ -22,6 +23,8 @@ export interface AppInstallerClientDeps {
-   channel: string
-   light: boolean
-   feedBaseUrl: string
-+  /** The MSIX quad baked into this artifact; Light compares against it. */
-+  packageVersion?: string
-   identityName: string
-   resourcesPath: string
-   appVersion: string
-@@ -32,14 +35,31 @@ export interface AppInstallerClientDeps {
- }
- 
- export function createAppInstallerStrategy(deps: AppInstallerClientDeps, target?: ChannelTarget): AppInstallerStrategy {
-+  // Light ships no payload Python, so it cannot ask the OS through the vendored
-+  // winrt checker. It reads the feed's own version document instead; the App
-+  // Installer still owns the swap on apply.
-+  const readsFeedItself = deps.light && deps.feedBaseUrl !== '' && Boolean(deps.packageVersion)
-+
-+  const run: AppInstallerStrategyDeps['run'] = readsFeedItself
-+    ? async () => {
-+        deps.log('[app-installer] checking the feed directly (light, no payload python)')
-+
-+        return lightFeedCheck({
-+          feedBaseUrl: deps.feedBaseUrl,
-+          channel: deps.channel,
-+          packageVersion: deps.packageVersion
-+        })
-+      }
-+    : (python, module) =>
-+        runAppInstallerChecker(python, module, {
-+          env: { ...deps.env, PYTHONPATH: deps.pythonPath },
-+          onStderr: stderr => console.error(`[app-installer] checker stderr: ${stderr.slice(0, 400)}`)
-+        })
-+
-   const strategyDeps: AppInstallerStrategyDeps = {
-     python: deps.python,
-     module: deps.module,
--    run: (python, module) =>
--      runAppInstallerChecker(python, module, {
--        env: { ...deps.env, PYTHONPATH: deps.pythonPath },
--        onStderr: stderr => console.error(`[app-installer] checker stderr: ${stderr.slice(0, 400)}`)
--      }),
-+    run,
-     channel: deps.channel,
-     light: deps.light,
-     feedBaseUrl: deps.feedBaseUrl,
-diff --git a/apps/desktop/electron/updater/app-installer.ts b/apps/desktop/electron/updater/app-installer.ts
-index 0654f591..141228bb 100644
---- a/apps/desktop/electron/updater/app-installer.ts
-+++ b/apps/desktop/electron/updater/app-installer.ts
-@@ -86,6 +86,9 @@ export function appInstallerCheckToStatus(check: AppInstallerCheck, appVersion:
-     updateAvailable: check.available ?? undefined,
-     // null = unknown (checker unavailable) — surface honestly, never "no update".
-     error: check.available === null ? check.error || 'update check unavailable' : undefined,
-+    // Names the release the changelog is read from; without it the dialog falls
-+    // back to the repository's newest release, which may not be this one.
-+    latestTag: check.latestTag,
-     fetchedAt: Date.now()
-   }
- }
-@@ -414,7 +417,7 @@ export class AppInstallerStrategy {
-   }
- }
- 
--function newerWindowsVersion(target: string, current: string): boolean {
-+export function newerWindowsVersion(target: string, current: string): boolean {
-   const parse = (version: string): number[] => {
-     if (!/^\d+\.\d+\.\d+\.\d+$/.test(version)) {
-       throw new Error('Windows channel updates require native numeric versions')
-diff --git a/apps/desktop/electron/updater/light-feed-check.ts b/apps/desktop/electron/updater/light-feed-check.ts
-new file mode 100644
-index 00000000..d0aa90a2
---- /dev/null
-+++ b/apps/desktop/electron/updater/light-feed-check.ts
-@@ -0,0 +1,116 @@
-+/**
-+ * light-feed-check.ts
-+ *
-+ * The Light variant's update check, run in process.
-+ *
-+ * Light ships no Python payload, so the app-installer strategy's OS query
-+ * (`hermes_cli/windows_appinstaller_update.py`, which needs the `winrt`
-+ * projection) cannot run there: spawning the machine's `python` either finds
-+ * nothing, finds the Microsoft Store alias stub, finds a Python older than 3.11
-+ * (the runner passes `-P`), or finds one without pywinrt. Every one of those
-+ * ends as `available: null`, and the user reads "Couldn't check for updates"
-+ * with no way to learn why — the checker's stderr goes to a console a packaged
-+ * app does not have.
-+ *
-+ * So Light compares versions itself: read the feed's `version.json`, compare its
-+ * MSIX quad with the quad baked into this artifact, and answer the same JSON
-+ * contract the Python checker answers. `AppInstallerStrategy` needs no branch of
-+ * its own, and the App Installer still owns the swap on apply.
-+ *
-+ * The contract and its exit codes mirror `windows_appinstaller_update.py`:
-+ *   0  a boolean `available` came back (true = newer package on the feed)
-+ *   1  unknown, with `available: null` and an `error`
-+ */
-+
-+import { win32AppInstallerFeedPath } from '../app-updater'
-+import type { AppInstallerCheckResult } from '../appinstaller-checker'
-+
-+import { newerWindowsVersion } from './app-installer'
-+
-+const WINDOWS_QUAD_RE = /^\d+\.\d+\.\d+\.\d+$/
-+
-+export const LIGHT_FEED_CHECK_TIMEOUT_MS = 8_000
-+
-+/** The feed document the check reads: published next to the descriptor. */
-+export interface LightFeedVersion {
-+  /** Human release version, e.g. `1.0.4`. */
-+  version?: string
-+  /** Native MSIX package version, e.g. `2026.8345.1530.0`. */
-+  quad?: string
-+  /** Release tag, e.g. `v1.0.4`; the changelog is keyed on it. */
-+  tag?: string
-+}
-+
-+export interface LightFeedCheckDeps {
-+  feedBaseUrl: string
-+  channel: string
-+  /** The quad stamped into this artifact; an absent stamp cannot be compared. */
-+  packageVersion: string | undefined
-+  fetchImpl?: typeof fetch
-+  timeoutMs?: number
-+}
-+
-+/** `<feed>/releases/win32/light/<channel>/version.json`, beside the descriptor. */
-+export function lightFeedVersionUrl(feedBaseUrl: string, channel: string): string {
-+  return `${feedBaseUrl.replace(/\/+$/, '')}/${win32AppInstallerFeedPath(channel, true)}version.json`
-+}
-+
-+/** The same feed's descriptor, reported back as the source a caller may stage. */
-+export function lightFeedDescriptorUrl(feedBaseUrl: string, channel: string): string {
-+  return `${feedBaseUrl.replace(/\/+$/, '')}/${win32AppInstallerFeedPath(channel, true)}${channel}.appinstaller`
-+}
-+
-+function unknown(error: string): AppInstallerCheckResult {
-+  return { code: 1, stdout: JSON.stringify({ available: null, error }) }
-+}
-+
-+/**
-+ * Compare the feed's package version with this artifact's. Resolves (never
-+ * rejects) with the checker contract: an unreachable or unusable feed is an
-+ * honest unknown, never a fake "no updates".
-+ */
-+export async function lightFeedCheck(deps: LightFeedCheckDeps): Promise<AppInstallerCheckResult> {
-+  const installed = (deps.packageVersion ?? '').trim()
-+
-+  if (!WINDOWS_QUAD_RE.test(installed)) {
-+    return unknown('this build carries no MSIX package version to compare against')
-+  }
-+
-+  const url = lightFeedVersionUrl(deps.feedBaseUrl, deps.channel)
-+  const fetchImpl = deps.fetchImpl ?? fetch
-+
-+  let doc: LightFeedVersion | null
-+
-+  try {
-+    const response = await fetchImpl(url, {
-+      headers: { Accept: 'application/json' },
-+      signal: AbortSignal.timeout(deps.timeoutMs ?? LIGHT_FEED_CHECK_TIMEOUT_MS)
-+    })
-+
-+    if (!response.ok) {
-+      return unknown(`feed answered ${response.status} for ${url}`)
-+    }
-+
-+    doc = (await response.json()) as LightFeedVersion | null
-+  } catch (error) {
-+    return unknown(`feed check failed: ${(error as Error).message}`)
-+  }
-+
-+  const quad = typeof doc?.quad === 'string' ? doc.quad.trim() : ''
-+
-+  if (!WINDOWS_QUAD_RE.test(quad)) {
-+    return unknown(`feed published no usable package version at ${url}`)
-+  }
-+
-+  const tag = typeof doc?.tag === 'string' && doc.tag.trim() !== '' ? doc.tag.trim() : undefined
-+
-+  return {
-+    code: 0,
-+    stdout: JSON.stringify({
-+      available: newerWindowsVersion(quad, installed),
-+      availability: newerWindowsVersion(quad, installed) ? 'Available' : 'NoUpdates',
-+      source_uri: lightFeedDescriptorUrl(deps.feedBaseUrl, deps.channel),
-+      ...(tag ? { latest_tag: tag } : {})
-+    })
-+  }
-+}
 diff --git a/apps/desktop/electron/updater/msix-stage.test.ts b/apps/desktop/electron/updater/msix-stage.test.ts
 index 3bd1e116..0b40aa8a 100644
 --- a/apps/desktop/electron/updater/msix-stage.test.ts
@@ -445,10 +172,10 @@ index d8071ef1..5e87fb9a 100644
    }
  
 diff --git a/apps/desktop/scripts/before-build.mjs b/apps/desktop/scripts/before-build.mjs
-index faab80af..51af0b7e 100644
+index ce1fa77f..f09a144e 100644
 --- a/apps/desktop/scripts/before-build.mjs
 +++ b/apps/desktop/scripts/before-build.mjs
-@@ -147,9 +147,8 @@ function writeMsixExtensions() {
+@@ -163,9 +163,8 @@ function writeMsixExtensions() {
    //   * Id caps at 39 chars (opaque makeappx maxLength violation otherwise) —
    //     it only discriminates within the package, so it stays a fixed short
    //     literal and DisplayName carries the variant name.
@@ -460,119 +187,52 @@ index faab80af..51af0b7e 100644
      xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
      Category="windows.appExtension">
    <uap3:AppExtension
-diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
-new file mode 100644
-index 00000000..65cc3adc
---- /dev/null
-+++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/__init__.py
-@@ -0,0 +1 @@
-+# hermes-light checker package (windows_appinstaller_update vendored for Light update checks)
-diff --git a/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
-new file mode 100644
-index 00000000..71b34f93
---- /dev/null
-+++ b/apps/desktop/scripts/hermes-light-checker/hermes_cli/windows_appinstaller_update.py
-@@ -0,0 +1,96 @@
-+"""Check for an App Installer update for the running MSIX package.
-+
-+The out-of-store desktop installs are App Installer owned: the OS registered
-+the .appinstaller URI as the package's update source at install, so the
-+OS can tell us whether a newer package version is available. The desktop
-+shows its own prompt + tears down before the OS applies the swap.
-+
-+Run with the BUNDLED payload python (the winrt package ships there):
-+
-+    <payload>/tools/<python-entry>/python.exe -P -m hermes_cli.windows_appinstaller_update
-+
-+Exit codes:
-+  0  no update available, or this process has no package identity
-+  2  update available (the caller decides whether to prompt/teardown)
-+  1  error, including a missing registered App Installer update source
-+
-+API shape (pywinrt projection, verified against the installed winrt 3.2.1):
-+``Package.current`` is a static PROPERTY; the update check is the instance
-+method ``Package.check_update_availability_async`` — ``PackageManager`` has
-+no such method. ``PackageUpdateAvailability`` members (verified live in the
-+installed projection): UNKNOWN=0, NO_UPDATES=1, AVAILABLE=2, REQUIRED=3,
-+ERROR=4. Only the specific "no package identity" HRESULT (0x80073D54) means
-+not-packaged; every other failure is an unknown, never a "no update".
-+"""
-+
-+import json
-+import sys
-+
-+# HRESULT 0x80073D54 — "The process has no package identity." The one
-+# failure that positively identifies a non-packaged (dev) run.
-+_NO_PACKAGE_IDENTITY_HRESULT = -2147009196
-+
-+
-+def _load_projection():
-+    from winrt.windows.applicationmodel import Package, PackageUpdateAvailability
-+
-+    return Package, PackageUpdateAvailability
-+
-+
-+def main() -> int:
-+    try:
-+        Package, PackageUpdateAvailability = _load_projection()
-+    except ImportError as exc:
-+        # The winrt module is absent (older payload without the dep): the
-+        # update check cannot run. Report unknown, not "no update".
-+        print(json.dumps({"available": None, "error": f"winrt import failed: {exc}"}))
-+        return 1
-+
-+    # Property access, not a call: a packaged process gets the Package
-+    # instance; a dev run raises the package-identity HRESULT.
-+    try:
-+        package = Package.current
-+    except OSError as exc:
-+        if getattr(exc, "winerror", None) == _NO_PACKAGE_IDENTITY_HRESULT:
-+            print(json.dumps({"available": False, "reason": "not-packaged"}))
-+            return 0
-+        print(json.dumps({"available": None, "error": f"package identity failed: {exc}"}))
-+        return 1
-+    except Exception as exc:
-+        print(json.dumps({"available": None, "error": f"package identity failed: {exc}"}))
-+        return 1
-+
-+    try:
-+        source = package.get_app_installer_info()
-+        if source is None:
-+            print(json.dumps({
-+                "available": None,
-+                "reason": "no-app-installer-source",
-+                "error": "No App Installer update source is registered. Install Hermes through its .appinstaller file to enable updates.",
-+            }))
-+            return 1
-+        source_uri = source.uri.absolute_uri
-+        result = package.check_update_availability_async().get()
-+        availability = PackageUpdateAvailability(result.availability)
-+    except Exception as exc:
-+        print(json.dumps({"available": None, "error": f"check failed: {exc}"}))
-+        return 1
-+
-+    # Only AVAILABLE / REQUIRED mean "a newer package exists". NO_UPDATES is
-+    # the one honest "no". UNKNOWN and ERROR are NOT "no update" — reporting
-+    # them as such would suppress a real update prompt — so they surface as
-+    # an unknown with the availability name as the extended error.
-+    if availability == PackageUpdateAvailability.NO_UPDATES:
-+        print(json.dumps({"available": False, "availability": availability.name, "source_uri": source_uri}))
-+        return 0
-+
-+    if availability in (PackageUpdateAvailability.AVAILABLE, PackageUpdateAvailability.REQUIRED):
-+        print(json.dumps({"available": True, "availability": availability.name, "source_uri": source_uri}))
-+        return 2
-+
-+    print(json.dumps({"available": None, "error": f"availability unknown: {availability.name}"}))
-+    return 1
-+
-+
-+if __name__ == "__main__":
-+    sys.exit(main())
+diff --git a/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs b/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs
+index 3a6e32c5..8ffc26f1 100644
+--- a/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs
++++ b/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs
+@@ -127,7 +127,7 @@ test.each([
+   }
+ )
+ 
+-test('Store, commit, dev, stable Light, and channel-request builds strictly exclude uap13 and Update.appinstaller', () => {
++test('Store, commit, dev, and channel-request builds strictly exclude uap13 and Update.appinstaller', () => {
+   // Store manifest never gets uap13 and clears any stale Update.appinstaller.
+   const storeFx = makeFixture({ store: true, tag: 'v0.27.1' })
+   const staleAi = path.join(storeFx.app, 'build', 'Update.appinstaller')
+@@ -141,7 +141,9 @@ test('Store, commit, dev, stable Light, and channel-request builds strictly excl
+   // Eligibility gate rejects every non-sideload-release mode.
+   const base = 'https://hermes-assets.nousresearch.com'
+   expect(sideloadAutoUpdateFeed({ tag: 'v0.27.1', store: true, light: false, channelRequest: null, publicUrl: base, variant: 'store' })).toBeNull()
+-  expect(sideloadAutoUpdateFeed({ tag: 'v0.27.1', store: false, light: true, channelRequest: null, publicUrl: base, variant: 'light' })).toBeNull()
++  // hermes-light publishes a stable Light feed, so a stable Light does bind to it.
++  expect(sideloadAutoUpdateFeed({ tag: 'v0.27.1', store: false, light: true, channelRequest: null, publicUrl: base, variant: 'light' }))
++    .toEqual({ channel: 'stable', publicBase: base })
+   expect(sideloadAutoUpdateFeed({ tag: 'commit.20260907T001800Z-v0.27.1', store: false, light: false, channelRequest: null, publicUrl: base, variant: 'bundled' })).toBeNull()
+   expect(sideloadAutoUpdateFeed({ tag: '', store: false, light: false, channelRequest: null, publicUrl: base, variant: 'bundled' })).toBeNull()
+   expect(sideloadAutoUpdateFeed({ tag: 'v0.27.1', store: false, light: false, channelRequest: null, publicUrl: '', variant: 'bundled' })).toBeNull()
+@@ -206,7 +208,7 @@ test('electron-builder win.extraResources includes Update.appinstaller only for
+   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(true)
+   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: 'canary.20260907T001800Z-v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(true)
+   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'store', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
+-  expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'light', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
++  expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'light', HERMES_PAYLOAD_TAG: 'v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(true)
+   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'light', HERMES_PAYLOAD_TAG: 'canary.20260907T001800Z-v0.27.1', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(true)
+   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_BUILD_COMMIT: 'a'.repeat(40), CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
+   expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: '', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
 diff --git a/apps/desktop/scripts/write-build-stamp.mjs b/apps/desktop/scripts/write-build-stamp.mjs
-index 93e7ba46..4ff66432 100644
+index 5588c651..12529636 100644
 --- a/apps/desktop/scripts/write-build-stamp.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.mjs
+@@ -9,7 +9,7 @@
+ import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
+ import { resolve, join, relative, posix } from "path"
+ import productIdentity from "../product-identity.cjs"
+-import { CANARY_TAG_RE, COMMIT_TAG_RE, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
++import { COMMIT_TAG_RE, channelBuildRequest, releaseVersion } from "../../../scripts/msix-shared.mjs"
+ import { validateBundleEnvironment } from "./bundle-env.mjs"
+ import { execFileSync } from "child_process"
+ 
 @@ -35,7 +35,16 @@ function tryExec(argv, opts) {
  }
  
@@ -591,38 +251,34 @@ index 93e7ba46..4ff66432 100644
    if (!sha) return null
    const branch = env.GITHUB_REF_NAME || env.GITHUB_HEAD_REF || null
    return {
-@@ -260,7 +269,8 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+@@ -261,8 +270,9 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+     bootstrap: 'self',
      store: 'microsoft-store',
-     // Linux bundles ship only an AppImage; the app falls back to external when it runs as anything else.
-     bundled: { win32: 'app-installer', darwin: 'electron-updater', linux: 'electron-updater' }[platform] || 'external',
--    light: platform === 'darwin' ? 'electron-updater' : 'external'
-+    // hermes-light: win32 updates via App Installer feed, linux via electron-updater.
-+    light: { win32: 'app-installer', darwin: 'electron-updater', linux: 'electron-updater' }[platform] || 'external'
+     bundled: native || 'external',
+-    // Only Canaries publish Light feeds; any other Light build has none to poll.
+-    light: (CANARY_TAG_RE.test(env.HERMES_PAYLOAD_TAG || '') && native) || 'external'
++    // hermes-light: this fork publishes a Light feed for every release, so the
++    // platform's native updater owns Light on all tags, not only Canaries.
++    light: native || 'external'
    }[variant]
    if (!updateMechanism) throw new Error(`Unknown desktop variant: ${variant}`)
    if (channelBuild && (updateMechanism === 'external' || platform === 'linux')) throw new Error('Channel builds require a supported native update owner')
-@@ -268,6 +278,20 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+@@ -270,6 +280,14 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
    if (bundled && !payload?.runtime?.commands?.hermes) {
      throw new Error('PM payload has no completed launch contract; stage the bundle before packaging')
    }
-+  // hermes-light: Light ships no Python payload, so the update path cannot ask
-+  // the OS on its own. Stamp the MSIX quad (the human version in `tag` is not
-+  // it, and `app.getVersion()` reports the latter) plus the feed origin the app
-+  // composes `<base>/win32/<variant><channel>/…` against — which is why the
-+  // base carries the `releases/` segment the release scripts publish under.
++  // hermes-light: the feed origin this artifact was built against, so an
++  // installed Light can reach its descriptor without depending on the user's
++  // config (the base carries the `releases/` segment the release scripts publish
++  // under; the app composes `<base>/win32/<variant><channel>/…` against it).
 +  const lightUpdateFacts =
-+    variant === 'light'
-+      ? {
-+          ...(env.HERMES_MSIX_QUAD ? { packageVersion: String(env.HERMES_MSIX_QUAD) } : {}),
-+          ...(env.CLOUDFLARE_R2_PUBLIC_URL
-+            ? { feedBaseUrl: `${String(env.CLOUDFLARE_R2_PUBLIC_URL).replace(/\/+$/, '')}/releases` }
-+            : {})
-+        }
++    variant === 'light' && env.CLOUDFLARE_R2_PUBLIC_URL
++      ? { feedBaseUrl: `${String(env.CLOUDFLARE_R2_PUBLIC_URL).replace(/\/+$/, '')}/releases` }
 +      : {}
    return {
      ...base,
      payload: variant === "store" ? "bundled" : variant || "bootstrap",
-@@ -275,6 +299,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
+@@ -277,6 +295,7 @@ export function buildStampPayload(stamp, env = process.env, platform = process.p
  
      updateMechanism: commitBuild ? 'external' : updateMechanism,
      tag: channelBuild?.receiverCandidate ? channelBuild.releaseTag : env.HERMES_PAYLOAD_TAG || null,
@@ -631,10 +287,10 @@ index 93e7ba46..4ff66432 100644
      ...(bundled ? { runtime: payload.runtime } : {})
    }
 diff --git a/apps/desktop/scripts/write-build-stamp.test.mjs b/apps/desktop/scripts/write-build-stamp.test.mjs
-index 84fd7fa9..f95f0fbe 100644
+index 62e762e0..e5700ac9 100644
 --- a/apps/desktop/scripts/write-build-stamp.test.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.test.mjs
-@@ -19,6 +19,18 @@ test('fromCI reads GITHUB_SHA / GITHUB_REF_NAME', () => {
+@@ -18,6 +18,18 @@ test('fromCI reads GITHUB_SHA / GITHUB_REF_NAME', () => {
    assert.equal(fromCI({}), null)
  })
  
@@ -653,11 +309,44 @@ index 84fd7fa9..f95f0fbe 100644
  test('fromLocalGit reads HEAD + branch + dirty status', () => {
    const calls = []
    const execFn = (argv) => {
+@@ -99,19 +111,23 @@ test('bundled stamp carries the builder contract and refuses an unstaged payload
+   assert.equal(buildStampPayload(baseStamp, { HERMES_DESKTOP_VARIANT: 'light' }, 'darwin', { runtime }).runtime, undefined)
+ })
+ 
+-test('Light names its own updater only where a Canary publishes a feed for it', () => {
++test('hermes-light: Light names its native updater on every tag, since this fork publishes the feed', () => {
+   const mechanism = (platform, tag) =>
+     buildStampPayload(baseStamp, { HERMES_DESKTOP_VARIANT: 'light', ...(tag ? { HERMES_PAYLOAD_TAG: tag } : {}) }, platform)
+       .updateMechanism
+-  const canary = 'canary.20260906T000000Z-v0.29.0'
+-  assert.equal(mechanism('win32', canary), 'app-installer')
+-  assert.equal(mechanism('linux', canary), 'electron-updater')
+-  assert.equal(mechanism('darwin', canary), 'electron-updater')
+-  // No stable Light feed exists: a self-built Light must not poll one (#165315).
+-  for (const platform of ['win32', 'linux', 'darwin']) {
+-    assert.equal(mechanism(platform, 'v0.29.0'), 'external')
+-    assert.equal(mechanism(platform), 'external')
++  for (const tag of ['canary.20260906T000000Z-v0.29.0', 'v0.29.0', undefined]) {
++    assert.equal(mechanism('win32', tag), 'app-installer')
++    assert.equal(mechanism('linux', tag), 'electron-updater')
++    assert.equal(mechanism('darwin', tag), 'electron-updater')
+   }
++  // The feed origin is stamped so the app does not depend on the user's config.
++  const stamp = buildStampPayload(
++    baseStamp,
++    { HERMES_DESKTOP_VARIANT: 'light', HERMES_PAYLOAD_TAG: 'v0.29.0', CLOUDFLARE_R2_PUBLIC_URL: 'https://raw.githubusercontent.com/aldemaroc/hermes-light/feed' },
++    'linux'
++  )
++  assert.equal(stamp.feedBaseUrl, 'https://raw.githubusercontent.com/aldemaroc/hermes-light/feed/releases')
++  assert.equal(buildStampPayload(baseStamp, { HERMES_DESKTOP_VARIANT: 'light' }, 'linux').feedBaseUrl, undefined)
+ })
+ 
+ test('source builds declare the same artifact schema, without a payload', () => {
 diff --git a/scripts/bundles/release_artifacts.py b/scripts/bundles/release_artifacts.py
-index d1cea9cb..49a98a44 100644
+index 237b36a3..b63a18f6 100644
 --- a/scripts/bundles/release_artifacts.py
 +++ b/scripts/bundles/release_artifacts.py
-@@ -1359,12 +1359,22 @@ def write_embedded_appinstaller(out: Path, *, tag: str, archive: str, bundle: st
+@@ -1363,12 +1363,21 @@ def write_embedded_appinstaller(out: Path, *, tag: str, archive: str, bundle: st
      publish_canary_appinstaller keeps beside its feed."""
      from scripts.releases.r2 import staging_key_for
  
@@ -665,12 +354,10 @@ index d1cea9cb..49a98a44 100644
 +
      channel = release_channel(tag)
      base = public_base.rstrip("/")
--    feed = f"releases/win32/{channel}"
+     feed = _windows_feed_directory(channel, light=light)
 -    artifact = staging_key_for(archive, bundle) if channel == "stable" else f"{feed}/{bundle}"
-+    # hermes-light: the Light variant feeds from its own win32/light subtree, and its
-+    # bundle lives as a GitHub release asset rather than an R2 staging archive.
-+    variant_dir = "light/" if _os.environ.get("HERMES_DESKTOP_VARIANT") == "light" else ""
-+    feed = f"releases/win32/{variant_dir}{channel}"
++    # hermes-light: the Light bundle lives as a GitHub release asset, addressed
++    # absolutely, rather than an R2 staging archive.
 +    artifact_base = _os.environ.get("HERMES_LIGHT_ARTIFACT_BASE", "").rstrip("/")
 +    if artifact_base:
 +        artifact_uri = f"{artifact_base}/{bundle}"
@@ -684,20 +371,21 @@ index d1cea9cb..49a98a44 100644
  
  STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"
 diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
-index 189c0478..5bb0a8e7 100644
+index 2b9f84b0..aa132f84 100644
 --- a/scripts/msix-shared.mjs
 +++ b/scripts/msix-shared.mjs
-@@ -269,7 +269,8 @@ export const EMBEDDED_APPINSTALLER_PATH = 'app\\resources\\Update.appinstaller'
-  * @returns {{ channel: 'stable' | 'canary', publicBase: string } | null}
-  */
- export function sideloadAutoUpdateFeed({ tag, store, light, channelRequest, publicUrl, variant }) {
--  if (store || light || channelRequest || variant !== 'bundled') return null
-+  if (store || channelRequest) return null
-+  if (variant !== 'bundled' && variant !== 'light') return null
+@@ -273,7 +273,9 @@ export function sideloadAutoUpdateFeed({ tag, store, light, channelRequest, publ
    const value = String(tag || '')
    /** @type {'stable' | 'canary' | null} */
    let channel = null
-@@ -363,6 +364,24 @@ export function stageChannelManifest(desktopDir, request) {
+-  if (STABLE_TAG_RE.test(value) && !light) channel = 'stable'
++  // hermes-light publishes a Light feed for stable tags too, so a stable Light
++  // sideload package binds to the descriptor its promotion publishes.
++  if (STABLE_TAG_RE.test(value)) channel = 'stable'
+   else if (CANARY_TAG_RE.test(value)) channel = 'canary'
+   else return null
+ 
+@@ -363,6 +365,24 @@ export function stageChannelManifest(desktopDir, request) {
    fs.writeFileSync(extensions, xml.replace(/<uap5:Extension\b[^>]*Category="windows\.appExecutionAlias"[^>]*>[\s\S]*?<\/uap5:Extension>/g, ''), 'utf8')
  }
  
@@ -722,7 +410,7 @@ index 189c0478..5bb0a8e7 100644
  /**
   * Resolve the app identity for a desktop build from the app dir: the product
   * identity + package version. Pure-ish (reads product-identity.cjs and
-@@ -407,7 +426,9 @@ export function appIdentity(desktopDir, tag = process.env.HERMES_PAYLOAD_TAG ||
+@@ -407,7 +427,9 @@ export function appIdentity(desktopDir, tag = process.env.HERMES_PAYLOAD_TAG ||
    if (CANARY_TAG_RE.test(String(tag)) || COMMIT_TAG_RE.test(String(tag)) || (tag && STABLE_TAG_RE.test(tag))) {
      return {
        identity,
