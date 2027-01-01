@@ -30,14 +30,20 @@ function Stop-HermesProcesses {
 }
 
 function Remove-HermesData {
-  # User-data roots observed for the Light thin client (Electron userData,
-  # the HERMES_HOME the launcher keeps beside it, and the canary channels).
+  # User-data roots for Light and the bundled variants: the Electron userData the
+  # Light client actually uses is `HermesLight` (beside an empty `Hermes Light`
+  # some builds created), the launcher's HERMES_HOME is `~\.hermes` on Windows,
+  # and the bundled builds use `Hermes` plus the canary channels.
   $targets = @(
     (Join-Path $env:LOCALAPPDATA 'hermes'),
+    (Join-Path $env:LOCALAPPDATA 'HermesLight'),
     (Join-Path $env:APPDATA 'Hermes'),
+    (Join-Path $env:APPDATA 'HermesLight'),
+    (Join-Path $env:APPDATA 'Hermes Light'),
     (Join-Path $env:APPDATA 'HermesBundledCanary'),
     (Join-Path $env:APPDATA 'Hermes Agent Canary'),
-    (Join-Path $env:LOCALAPPDATA 'com.nousresearch.hermes.setup')
+    (Join-Path $env:LOCALAPPDATA 'com.nousresearch.hermes.setup'),
+    (Join-Path $env:USERPROFILE '.hermes')
   )
 
   # Residual MSIX container data for this package family, if the OS left any.
