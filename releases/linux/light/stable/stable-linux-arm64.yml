@@ -1,0 +1,13 @@
+{
+  "version": "1.1.2",
+  "files": [
+    {
+      "url": "https://github.com/aldemaroc/hermes-light/releases/download/v1.1.2/HermesLight-1.1.2-linux-arm64.AppImage",
+      "sha512": "GVGE9ZoKCLcMITUUxm6n/QQFRL+QhI5nfL8ACshiRI/DHzwoselUcdbJlL68wUuF294h9QeH7oHdnZCbW9mniQ==",
+      "size": 138598710
+    }
+  ],
+  "path": "https://github.com/aldemaroc/hermes-light/releases/download/v1.1.2/HermesLight-1.1.2-linux-arm64.AppImage",
+  "sha512": "GVGE9ZoKCLcMITUUxm6n/QQFRL+QhI5nfL8ACshiRI/DHzwoselUcdbJlL68wUuF294h9QeH7oHdnZCbW9mniQ==",
+  "releaseDate": "1970-01-01T00:00:00.000Z"
+}
