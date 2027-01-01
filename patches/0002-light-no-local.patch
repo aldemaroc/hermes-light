@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron/connection-registry.ts b/apps/desktop/electron/connection-registry.ts
-index 1119aab2..79d95cbf 100644
+index 4727ebd04aa..c709a01c294 100644
 --- a/apps/desktop/electron/connection-registry.ts
 +++ b/apps/desktop/electron/connection-registry.ts
 @@ -48,11 +48,25 @@ import {
@@ -28,7 +28,7 @@ index 1119aab2..79d95cbf 100644
  /** Connection kinds. 'cloud' is remote-shaped (see modeIsRemoteLike) but keeps
   * its provenance so the UI can render the right card and updates can skip
   * platform-managed instances. */
-@@ -632,6 +646,11 @@ export function resolveRegistryLocalRoute(
+@@ -640,6 +654,11 @@ export function resolveRegistryLocalRoute(
    const profileKey = raw || 'default'
    const concrete = raw.length > 0
  
@@ -40,7 +40,7 @@ index 1119aab2..79d95cbf 100644
    // The Nous auth host (the local gateway that mints Hermes Cloud passes) is THIS machine's default
    // profile, always: a remote override saved for it, or a remote primary, must not route it there.
    // Delegating would follow the primary's route, which for a Cloud primary is the very boot waiting
-@@ -1111,6 +1130,11 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
+@@ -1119,6 +1138,11 @@ export function normalizeConnectionInput(input: ConnectionInput, registry: Conne
    const kind = input.kind
  
    if (kind === 'local') {
@@ -52,7 +52,7 @@ index 1119aab2..79d95cbf 100644
      // The local entry is managed by the app; only its label is editable.
      return { id: LOCAL_CONNECTION_ID, kind: 'local', label }
    }
-@@ -1501,12 +1525,17 @@ export function normalizeRegistry(raw: unknown): ConnectionRegistry {
+@@ -1509,12 +1533,17 @@ export function normalizeRegistry(raw: unknown): ConnectionRegistry {
      }
    }
  
@@ -72,7 +72,7 @@ index 1119aab2..79d95cbf 100644
    const storedLastUsed = String(parsed.lastUsed || '').trim()
  
    const normalized: ConnectionRegistry = {
-@@ -1711,7 +1740,12 @@ export function removeConnection(registry: ConnectionRegistry, id: string): Conn
+@@ -1719,7 +1748,12 @@ export function removeConnection(registry: ConnectionRegistry, id: string): Conn
      throw new Error('The local connection cannot be removed.')
    }
  
@@ -86,7 +86,7 @@ index 1119aab2..79d95cbf 100644
    const link = cloudMachineLink(target)
  
    const disconnectedCloudMachines = link
-@@ -1772,6 +1806,11 @@ export function reconcileAppliedGlobalConnection(
+@@ -1780,6 +1814,11 @@ export function reconcileAppliedGlobalConnection(
  
    if (!modeIsRemoteLike(mode)) {
      if (mode === 'local') {
@@ -99,7 +99,7 @@ index 1119aab2..79d95cbf 100644
      }
  
 diff --git a/apps/desktop/electron/gateway-connections-store.ts b/apps/desktop/electron/gateway-connections-store.ts
-index 72c57322..3a35f4b1 100644
+index 6a4100ad320..68f1271ec48 100644
 --- a/apps/desktop/electron/gateway-connections-store.ts
 +++ b/apps/desktop/electron/gateway-connections-store.ts
 @@ -47,6 +47,7 @@ import { normalizeRemoteBaseUrl } from './connection-config'
@@ -110,7 +110,7 @@ index 72c57322..3a35f4b1 100644
    LOCAL_CONNECTION_ID,
    migrateV1ToRegistry,
    normalizeRegistry,
-@@ -440,8 +441,11 @@ export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionR
+@@ -448,8 +449,11 @@ export function mergeRegistries(store: ConnectionRegistry, incoming: ConnectionR
  
    const quarantined = [...(store.quarantined || []), ...(incoming.quarantined || [])].slice(0, REGISTRY_QUARANTINE_CAP)
    const mapId = (id: string) => idMap.get(id) || LOCAL_CONNECTION_ID
@@ -123,7 +123,7 @@ index 72c57322..3a35f4b1 100644
    const lastUsed = store.lastUsed === store.primary ? mapId(incoming.lastUsed) : store.lastUsed
  
    const disconnectedCloudMachines = normalizeDisconnectedCloudMachines([
-@@ -759,7 +763,14 @@ export function readLegacyUserDataRegistry(
+@@ -767,7 +771,14 @@ export function readLegacyUserDataRegistry(
      log?.(`[connections] ${file} could not be parsed; it is left in place and imports nothing.`)
    }
  
@@ -139,7 +139,7 @@ index 72c57322..3a35f4b1 100644
  
    return reconcileRegistryDrift(registry, v1Config).registry
  }
-@@ -883,7 +894,7 @@ export function createGatewayConnectionsStore(deps: GatewayConnectionsStoreDeps)
+@@ -891,7 +902,7 @@ export function createGatewayConnectionsStore(deps: GatewayConnectionsStoreDeps)
        })
  
        deps.log?.(
@@ -149,10 +149,10 @@ index 72c57322..3a35f4b1 100644
          } sign-in(s) from ${userDataKey} into ${file}`
        )
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 243d8da2..e6935827 100644
+index 68e2aa6e6d6..eb2608b0c36 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
-@@ -3502,6 +3502,35 @@ function resolveUpdaterChannelFromStamp(): string {
+@@ -3509,6 +3509,35 @@ function resolveUpdaterChannelFromStamp(): string {
    return packagedReleaseChannel(INSTALL_STAMP) ?? 'stable'
  }
  
@@ -188,7 +188,7 @@ index 243d8da2..e6935827 100644
  /** Invalidate connections and wait for every owned backend before the swap. */
  async function teardownBundledBackend(): Promise<void> {
    isQuittingForHandoff = true
-@@ -4655,6 +4684,12 @@ const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog
+@@ -4662,6 +4691,12 @@ const installedRuntimeGate = createInstalledRuntimeGate(process.env, rememberLog
  const BOOT_RUNG_PROBE = { hermesHome: HERMES_HOME, onProbeTimeout: 'accept', log: rememberLog } as const
  
  async function resolveHermesBackend(backendArgs: string[], progress?: typeof advanceBootProgress): Promise<ResolvedHermesBackend> {
@@ -201,7 +201,7 @@ index 243d8da2..e6935827 100644
    assertLocalBackendAllowed()
    const payload = await runnableBundledPayload(rememberLog, progress)
  
-@@ -4854,6 +4889,11 @@ async function ensureRuntime(
+@@ -4861,6 +4896,11 @@ async function ensureRuntime(
    backend: ResolvedHermesBackend,
    assertStillOwned: () => void
  ): Promise<ResolvedHermesBackend> {
@@ -213,7 +213,7 @@ index 243d8da2..e6935827 100644
    localBackendLifecycle.assertCanStart()
    assertStillOwned()
  
-@@ -9627,6 +9667,13 @@ async function ensureRegistryBackend(
+@@ -9531,6 +9571,13 @@ async function ensureRegistryBackend(
    const passive = Boolean(opts.passive)
    const registry = readAvailableConnections()
    const id = registryDialConnectionId(connectionId, registry.primary)
@@ -227,7 +227,7 @@ index 243d8da2..e6935827 100644
    assertConnectionAllowed(id)
    const source = registry.connections.find(c => c.id === id)
  
-@@ -10478,6 +10525,11 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
+@@ -10382,6 +10429,11 @@ async function dialPoolBackend(profile, entry, opts: { forceLocal?: boolean; poo
      directoryExists(path.join(HERMES_HOME, 'profiles', key))
    )
  

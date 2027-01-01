@@ -1,5 +1,5 @@
 diff --git a/apps/desktop/electron-builder.config.cjs b/apps/desktop/electron-builder.config.cjs
-index 70ec3b23..6b44e114 100644
+index 70ec3b23211..6b44e1141ba 100644
 --- a/apps/desktop/electron-builder.config.cjs
 +++ b/apps/desktop/electron-builder.config.cjs
 @@ -92,10 +92,10 @@ if (!/^\d+\.\d+\.\d+$/.test(electronVersion)) {
@@ -28,7 +28,7 @@ index 70ec3b23..6b44e114 100644
      // Electron reads productName before main.ts pins userData. Only stable
      // full Desktop (including Store and stable branding) should use Hermes.
 diff --git a/apps/desktop/electron/install-stamp.ts b/apps/desktop/electron/install-stamp.ts
-index c3381846..8a2c5325 100644
+index c33818463f2..8a2c53254ff 100644
 --- a/apps/desktop/electron/install-stamp.ts
 +++ b/apps/desktop/electron/install-stamp.ts
 @@ -97,6 +97,12 @@ export interface InstallStamp {
@@ -45,9 +45,18 @@ index c3381846..8a2c5325 100644
  
  declare const __HERMES_INSTALL_STAMP__: InstallStamp
 diff --git a/apps/desktop/electron/main.ts b/apps/desktop/electron/main.ts
-index 9446867f..28b941f7 100644
+index 9446867f521..68e2aa6e6d6 100644
 --- a/apps/desktop/electron/main.ts
 +++ b/apps/desktop/electron/main.ts
+@@ -630,7 +630,7 @@ import {
+ } from './secret-storage-policy'
+ import { selectPathsDialogProperties } from './select-paths-dialog'
+ import { selectRunnableBinary } from './select-runnable-binary'
+-import { onSessionEnd } from './session-end'
++import { onSessionEnd, onWindowsSessionEnd } from './session-end'
+ import { denyAllPermissions, installSessionPermissionPolicy } from './session-permission-policy'
+ import { assembleSidebarSessionSlices, withProfileTruncatedFlag } from './session-slice-assembly'
+ import {
 @@ -3498,7 +3498,10 @@ async function resolveCheckoutUpdateStrategy(): Promise<CheckoutStrategy> {
   * source.
   */
@@ -60,8 +69,113 @@ index 9446867f..28b941f7 100644
  }
  
  /** The updater channel from the baked install stamp ('canary' vs 'stable'). */
+@@ -16611,6 +16614,15 @@ app.whenReady().then(async () => {
+       quitConfirmedWithActiveWork = true
+     }
+   })
++  // Windows has no `before-quit` for a shutdown or log-off: the window hears `session-end` instead, and that is the
++  // only chance to record the exit before the OS ends the process.
++  onWindowsSessionEnd({
++    app,
++    settle: reason => {
++      crashRecovery.markCleanExit()
++      rememberLog(`[quit] the desktop session is ending (${reason})`)
++    }
++  })
+   const launchGuards = await runBundleLaunchGuards({
+     app,
+     dialog,
+diff --git a/apps/desktop/electron/session-end.test.ts b/apps/desktop/electron/session-end.test.ts
+index fc8d7e091d2..40ab049b980 100644
+--- a/apps/desktop/electron/session-end.test.ts
++++ b/apps/desktop/electron/session-end.test.ts
+@@ -2,7 +2,7 @@ import { EventEmitter } from 'node:events'
+ 
+ import { describe, expect, it, vi } from 'vitest'
+ 
+-import { onSessionEnd } from './session-end'
++import { onSessionEnd, onWindowsSessionEnd } from './session-end'
+ 
+ /** Electron's Linux powerMonitor: it asks logind to wait for a `shutdown` listener, but never for its first listener. */
+ function fakePowerMonitor() {
+@@ -72,3 +72,36 @@ describe('onSessionEnd', () => {
+     expect(start('win32').signals.eventNames()).toEqual([])
+   })
+ })
++
++/** Electron's Windows session end: the app announces every window, and the OS tells that window the session is over. */
++function windowsSession(platform: NodeJS.Platform = 'win32') {
++  const appEvents = new EventEmitter()
++  const settled: string[] = []
++
++  onWindowsSessionEnd({ platform, app: appEvents, settle: reason => settled.push(reason) })
++
++  const createWindow = () => {
++    const window = new EventEmitter()
++    appEvents.emit('browser-window-created', {}, window)
++    return window
++  }
++
++  return { appEvents, createWindow, settled }
++}
++
++describe('onWindowsSessionEnd', () => {
++  it('records the exit only once a window hears the session really ending', () => {
++    const { createWindow, settled } = windowsSession()
++    const window = createWindow()
++
++    window.emit('query-session-end', {})
++    expect(settled).toEqual([])
++
++    window.emit('session-end', {})
++    expect(settled).toEqual(['system shutdown'])
++  })
++
++  it.each(['linux', 'darwin'] as const)('leaves %s session ends to its own handler', platform => {
++    expect(windowsSession(platform).appEvents.listenerCount('browser-window-created')).toBe(0)
++  })
++})
+diff --git a/apps/desktop/electron/session-end.ts b/apps/desktop/electron/session-end.ts
+index ed286fa93d5..c4ab4acf8ec 100644
+--- a/apps/desktop/electron/session-end.ts
++++ b/apps/desktop/electron/session-end.ts
+@@ -50,3 +50,34 @@ export function onSessionEnd({
+   // Ctrl-C is the user's own quit, not a session end. The terminal and the Wayland launcher each deliver a copy.
+   signals.on('SIGINT', quit)
+ }
++
++// Windows ends a session without Electron's `before-quit`: the OS announces it to every window (`session-end`, after
++// WM_ENDSESSION) and then terminates the process. Record the exit from that event so the next launch does not report a
++// previous run that never quit. `query-session-end` arrives earlier but a shutdown can still be cancelled there, so it
++// proves nothing about the session having ended.
++// Method syntax (bivariant) so Electron's overloaded `on` satisfies these seams and tests can pass tiny fakes.
++export interface WindowsSessionEndWindow {
++  on(event: 'session-end', listener: () => void): unknown
++}
++
++export interface WindowsSessionEndApp {
++  on(event: 'browser-window-created', listener: (event: unknown, window: WindowsSessionEndWindow) => void): unknown
++}
++
++export interface WindowsSessionEndOptions {
++  platform?: NodeJS.Platform
++  /** Electron's app, whose `browser-window-created` announces every window. */
++  app: WindowsSessionEndApp
++  /** Records the exit once a window hears the session ending. */
++  settle: (reason: string) => void
++}
++
++export function onWindowsSessionEnd({ platform = process.platform, app, settle }: WindowsSessionEndOptions): void {
++  if (platform !== 'win32') {
++    return
++  }
++
++  app.on('browser-window-created', (_event, window) => {
++    window.on('session-end', () => settle('system shutdown'))
++  })
++}
 diff --git a/apps/desktop/electron/updater/msix-stage.test.ts b/apps/desktop/electron/updater/msix-stage.test.ts
-index 3bd1e116..0b40aa8a 100644
+index 3bd1e116099..0b40aa8aa04 100644
 --- a/apps/desktop/electron/updater/msix-stage.test.ts
 +++ b/apps/desktop/electron/updater/msix-stage.test.ts
 @@ -37,6 +37,19 @@ const CANARY_ENTRY: AppInstallerMainEntry = {
@@ -108,7 +222,7 @@ index 3bd1e116..0b40aa8a 100644
  
  describe('readAppInstallerMainEntry', () => {
 diff --git a/apps/desktop/electron/updater/msix-stage.ts b/apps/desktop/electron/updater/msix-stage.ts
-index d8071ef1..5e87fb9a 100644
+index d8071ef1cb6..5e87fb9a4eb 100644
 --- a/apps/desktop/electron/updater/msix-stage.ts
 +++ b/apps/desktop/electron/updater/msix-stage.ts
 @@ -145,9 +145,49 @@ function assertWindowsQuad(version: string): void {
@@ -172,7 +286,7 @@ index d8071ef1..5e87fb9a 100644
    }
  
 diff --git a/apps/desktop/scripts/before-build.mjs b/apps/desktop/scripts/before-build.mjs
-index ce1fa77f..f09a144e 100644
+index ce1fa77f081..f09a144ea6a 100644
 --- a/apps/desktop/scripts/before-build.mjs
 +++ b/apps/desktop/scripts/before-build.mjs
 @@ -163,9 +163,8 @@ function writeMsixExtensions() {
@@ -188,7 +302,7 @@ index ce1fa77f..f09a144e 100644
      Category="windows.appExtension">
    <uap3:AppExtension
 diff --git a/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs b/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs
-index 3a6e32c5..8ffc26f1 100644
+index 3a6e32c52f6..8ffc26f1100 100644
 --- a/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs
 +++ b/apps/desktop/scripts/msix-uap13-autoupdate.test.mjs
 @@ -127,7 +127,7 @@ test.each([
@@ -221,7 +335,7 @@ index 3a6e32c5..8ffc26f1 100644
    expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_BUILD_COMMIT: 'a'.repeat(40), CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
    expect(hasAi(loadConfig({ HERMES_DESKTOP_VARIANT: 'bundled', HERMES_PAYLOAD_TAG: '', CLOUDFLARE_R2_PUBLIC_URL: base }))).toBe(false)
 diff --git a/apps/desktop/scripts/write-build-stamp.mjs b/apps/desktop/scripts/write-build-stamp.mjs
-index 5588c651..12529636 100644
+index 5588c651fd3..125296364f2 100644
 --- a/apps/desktop/scripts/write-build-stamp.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.mjs
 @@ -9,7 +9,7 @@
@@ -287,7 +401,7 @@ index 5588c651..12529636 100644
      ...(bundled ? { runtime: payload.runtime } : {})
    }
 diff --git a/apps/desktop/scripts/write-build-stamp.test.mjs b/apps/desktop/scripts/write-build-stamp.test.mjs
-index 62e762e0..e5700ac9 100644
+index 62e762e0aad..e5700ac931a 100644
 --- a/apps/desktop/scripts/write-build-stamp.test.mjs
 +++ b/apps/desktop/scripts/write-build-stamp.test.mjs
 @@ -18,6 +18,18 @@ test('fromCI reads GITHUB_SHA / GITHUB_REF_NAME', () => {
@@ -343,7 +457,7 @@ index 62e762e0..e5700ac9 100644
  
  test('source builds declare the same artifact schema, without a payload', () => {
 diff --git a/scripts/bundles/release_artifacts.py b/scripts/bundles/release_artifacts.py
-index 237b36a3..b63a18f6 100644
+index 237b36a35ea..b63a18f62cf 100644
 --- a/scripts/bundles/release_artifacts.py
 +++ b/scripts/bundles/release_artifacts.py
 @@ -1363,12 +1363,21 @@ def write_embedded_appinstaller(out: Path, *, tag: str, archive: str, bundle: st
@@ -371,7 +485,7 @@ index 237b36a3..b63a18f6 100644
  
  STABLE_DARWIN_DMG_CONTENT_TYPE = "application/x-apple-diskimage"
 diff --git a/scripts/msix-shared.mjs b/scripts/msix-shared.mjs
-index 2b9f84b0..aa132f84 100644
+index 2b9f84b0a30..aa132f84c38 100644
 --- a/scripts/msix-shared.mjs
 +++ b/scripts/msix-shared.mjs
 @@ -273,7 +273,9 @@ export function sideloadAutoUpdateFeed({ tag, store, light, channelRequest, publ
